@@ -26,14 +26,14 @@
 
 **目標**：實作具備崩潰恢復能力的磁碟型 LSM-Tree 儲存引擎。
 
-- [ ] 實作 thread-safe SkipList MemTable 與 Immutable MemTable 凍結機制
-- [ ] 實作 Write-Ahead Log (WAL)，支援 CRC32 校驗與崩潰恢復重放
-- [ ] 實作 SSTable 磁碟格式（Data Block、Index Block、Footer）
-- [ ] 實作 Bloom Filter 與 LRU Block Cache
-- [ ] 實作 Manifest 檔案與 Leveled Compaction（含 tombstone 回收）
-- [ ] 提供嵌入式 CLI 子命令（`get` / `put` / `delete` / `scan` / `compact`）
-- [ ] 完成隨機讀寫壓測與強制斷電恢復測試（Crash Recovery Suite）
-- [ ] 產出 YCSB 風格 Benchmark 報告並填入下方演進表
+- [x] 實作 thread-safe SkipList MemTable 與 Immutable MemTable 凍結機制
+- [x] 實作 Write-Ahead Log (WAL)，支援 CRC32 校驗與崩潰恢復重放
+- [x] 實作 SSTable 磁碟格式（Data Block、Index Block、Footer）
+- [x] 實作 Bloom Filter 與 LRU Block Cache
+- [x] 實作 Manifest 檔案與 Leveled Compaction（含 tombstone 回收）
+- [x] 提供嵌入式 CLI 子命令（`get` / `put` / `delete` / `scan` / `compact`）
+- [x] 完成隨機讀寫壓測與強制斷電恢復測試（Crash Recovery Suite）
+- [x] 產出 YCSB 風格 Benchmark 報告並填入下方演進表
 
 **Exit Gate**：隨機讀寫與模擬斷電恢復測試 100% 通過；Benchmark 報告完成且無記憶體/檔案控制代碼洩漏。
 
@@ -140,7 +140,7 @@
 | Phase / Tag | 工作負載 | 吞吐量 (ops/s) | P50 延遲 | P99 延遲 | 備註 / 硬體環境 |
 | :--- | :--- | ---: | ---: | ---: | :--- |
 | `v0.0.1-init` | — | — | — | — | Phase 0 僅含契約與 `InMemoryEngine` 佔位 |
-| `v0.1.0-storage` | YCSB-A / B / C (TBD) | TBD | TBD | TBD | 待 Phase 1 填入 |
+| `v0.1.0-storage` | YCSB-A (50%R/50%U) / YCSB-B (95%R/5%U) / YCSB-C (100%R/0%U); 50k records, 50k ops/workload, 16B key / 256B val, Zipfian θ=0.99, `sync_on_write=false`, memtable 4MiB, cache 16MiB, bloom 10b/key | A: 172,168 / B: 283,961 / C: 340,400 (Load: 93,481) | A: 3.56 us / B: 1.97 us / C: 1.81 us | A: 33.29 us / B: 23.12 us / C: 21.61 us | `--release` (`rustc 1.100.0`); 4× Intel Xeon @ 2.00GHz, 15Gi RAM, Linux 6.18.65, overlay on virtio `vda` (`ROTA=1`); CacheHit% A: 61.01% / B: 89.64% / C: 95.47% |
 | `v0.3.0-optimizer` | Join & Filter Suite (TBD) | TBD | TBD | TBD | 待 Phase 3 填入 |
 | `v0.4.0-mvcc` | Concurrent Tx Mix (TBD) | TBD | TBD | TBD | 待 Phase 4 填入 |
 | `v0.5.0-raft` | 3-Node Multi-Raft (TBD) | TBD | TBD | TBD | 待 Phase 5 填入 |

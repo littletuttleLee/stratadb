@@ -55,7 +55,7 @@
 | 階段 | 名稱 | 核心交付物 | Release Tag | 狀態 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Phase 0** | 架構奠基與工程基礎設施 | Monorepo 骨架、核心 Trait 契約、CI、`TEAMWORK.md`、ADR | `v0.0.1-init` | Done |
-| **Phase 1** | 高效能 LSM-Tree 儲存引擎 | MemTable (SkipList)、WAL (CRC32)、SSTable、Bloom Filter、Leveled Compaction | `v0.1.0-storage` | Planned |
+| **Phase 1** | 高效能 LSM-Tree 儲存引擎 | MemTable (SkipList)、WAL (CRC32)、SSTable、Bloom Filter、Leveled Compaction | `v0.1.0-storage` | Done |
 | **Phase 2** | SQL 編譯前端與執行引擎 | Lexer/Parser、Catalog、Binder、Volcano 執行器、`strata-cli` REPL | `v0.2.0-sql` | Planned |
 | **Phase 3** | 查詢最佳化器與索引系統 | RBO/CBO、二級索引、Hash/Merge Join、`EXPLAIN ANALYZE` | `v0.3.0-optimizer` | Planned |
 | **Phase 4** | ACID 交易、MVCC 與時光回溯 | MVCC、SI/SSI、版本 GC、`SELECT ... AS OF TIMESTAMP/VERSION` | `v0.4.0-mvcc` | Planned |
@@ -65,7 +65,7 @@
 
 ## 快速開始
 
-Phase 0 Workspace 僅使用 Rust 標準函式庫，無須下載外部依賴即可建置與測試：
+Workspace 僅使用 Rust 標準函式庫，無須下載外部依賴即可建置與測試：
 
 ```bash
 # 執行所有 Crate 單元測試
