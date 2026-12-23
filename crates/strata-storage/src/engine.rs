@@ -51,6 +51,7 @@ struct LevelFile {
 struct WriteState {
     wal_writer: Option<WalWriter>,
     wal_broken: bool,
+    wal_is_fresh_empty: bool,
 }
 
 struct DbState {
@@ -67,23 +68,41 @@ struct DbState {
     rng_state: u64,
     flushes_completed: u64,
     compactions_completed: u64,
+    /// Single SST file ID in the bottommost level known tombstone-free from this session.
+    clean_bottom_sst_id: Option<u64>,
 }
 
 impl DbState {
     fn to_version_state(&self, max_levels: usize) -> Result<VersionState> {
         let mut vs = VersionState::new(max_levels)?;
+        if self.levels.len() != max_levels {
+            return Err(StrataError::Internal(format!(
+                "DbState level count {} does not match max_levels {max_levels}",
+                self.levels.len()
+            )));
+        }
         vs.next_file_id = self.next_file_id;
         vs.next_seq = self.manifest_next_seq;
         vs.min_wal_id = self.manifest_min_wal_id;
+        let total_files: usize = self.levels.iter().map(Vec::len).sum();
+        let mut seen_ids = HashSet::with_capacity(total_files);
         for (level_idx, files) in self.levels.iter().enumerate() {
-            let level = u32::try_from(level_idx)
-                .map_err(|_| StrataError::Internal("level index exceeds u32::MAX".to_string()))?;
+            let out_level = &mut vs.levels[level_idx];
+            out_level.reserve(files.len());
             for f in files {
-                vs.apply_edit(VersionEdit::AddFile {
-                    level,
-                    meta: f.meta.clone(),
-                })?;
+                if !seen_ids.insert(f.meta.file_id) {
+                    return Err(StrataError::Corruption(format!(
+                        "duplicate SSTable file_id {} in DbState",
+                        f.meta.file_id
+                    )));
+                }
+                out_level.push(f.meta.clone());
             }
+            if level_idx == 0 {
+                // VersionState expects L0 ordered by file_id ASC; DbState stores (max_seq DESC, file_id DESC).
+                out_level.sort_by_key(|m| m.file_id);
+            }
+            // Non-L0 levels are already maintained strictly sorted and non-overlapping.
         }
         Ok(vs)
     }
@@ -338,6 +357,7 @@ impl LsmEngine {
             write_lock: Mutex::new(WriteState {
                 wal_writer: Some(wal_writer),
                 wal_broken: false,
+                wal_is_fresh_empty: true,
             }),
             compaction_lock: Mutex::new(()),
             state: RwLock::new(DbState {
@@ -355,6 +375,7 @@ impl LsmEngine {
                 rng_state,
                 flushes_completed: 0,
                 compactions_completed: 0,
+                clean_bottom_sst_id: None,
             }),
             bg_mutex: Mutex::new(BgControl {
                 stop: false,
@@ -414,11 +435,19 @@ impl LsmEngine {
             self.inner.run_compaction_task_locked(&task)?;
         }
 
-        // Final bottommost self-compaction pass drops every remaining tombstone.
+        // Final bottommost self-compaction pass drops every remaining tombstone,
+        // skipping redundant rewrites when the sole bottommost SST is already clean.
         let bottom_task = {
             let st = self.inner.lock_state_read()?;
-            let vs = st.to_version_state(self.inner.options.max_levels)?;
-            plan_full_compaction_bottom_pass(&vs, &self.inner.options)
+            let bottom = self.inner.options.max_levels - 1;
+            let already_clean_single = st.levels[bottom].len() == 1
+                && st.clean_bottom_sst_id == Some(st.levels[bottom][0].meta.file_id);
+            if already_clean_single {
+                None
+            } else {
+                let vs = st.to_version_state(self.inner.options.max_levels)?;
+                plan_full_compaction_bottom_pass(&vs, &self.inner.options)
+            }
         };
         if let Some(task) = bottom_task {
             self.inner.check_usable()?;
@@ -515,11 +544,33 @@ impl LsmEngine {
             first_err = Some(self.inner.format_latched_error());
         }
 
-        // Level 1: sync and drop active WAL writer.
+        // Level 1: sync and drop active WAL writer (or prune untouched fresh empty WAL on clean close).
         match self.inner.write_lock.lock() {
             Ok(mut ws) => {
                 if let Some(mut wal) = ws.wal_writer.take() {
-                    if let Err(e) = wal.sync() {
+                    let is_fresh_empty = ws.wal_is_fresh_empty
+                        && !ws.wal_broken
+                        && wal.file_size() == 0
+                        && !wal.is_dirty();
+                    ws.wal_is_fresh_empty = false;
+                    let can_prune = first_err.is_none()
+                        && !self.inner.bg_failed.load(Ordering::Acquire)
+                        && is_fresh_empty;
+                    if can_prune {
+                        let wal_path = wal.path().to_path_buf();
+                        drop(wal);
+                        match fs::remove_file(&wal_path) {
+                            Ok(()) => {
+                                if let Err(e) = sync_dir(&self.inner.dir) {
+                                    first_err = Some(e);
+                                }
+                            }
+                            Err(e) if e.kind() == ErrorKind::NotFound => {}
+                            Err(e) => {
+                                first_err = Some(e.into());
+                            }
+                        }
+                    } else if let Err(e) = wal.sync() {
                         if first_err.is_none() {
                             first_err = Some(e);
                         }
@@ -675,13 +726,17 @@ impl LsmEngineInner {
             .map_err(|_| StrataError::Internal("bg_mutex lock poisoned".to_string()))
     }
 
-    fn latch_fatal_error(&self, err: &StrataError) {
+    fn record_fatal_error(&self, err: &StrataError) {
         if let Ok(mut slot) = self.bg_error.lock() {
             if slot.is_none() {
                 *slot = Some(err.to_string());
             }
         }
         self.bg_failed.store(true, Ordering::Release);
+    }
+
+    fn latch_fatal_error(&self, err: &StrataError) {
+        self.record_fatal_error(err);
         if let Ok(mut bg) = self.bg_mutex.lock() {
             bg.stop = true;
             self.stall_cond.notify_all();
@@ -726,6 +781,21 @@ impl LsmEngineInner {
     fn allocate_file_id(&self) -> Result<u64> {
         let mut st = self.lock_state_write()?;
         let id = st.next_file_id;
+        st.next_file_id = id
+            .checked_add(1)
+            .ok_or_else(|| StrataError::Internal("file ID space exhausted".to_string()))?;
+        Ok(id)
+    }
+
+    /// Reserves a globally unique numeric Manifest ID under `state.write()`,
+    /// preventing collisions with concurrent WAL rotations (M3-1).
+    fn reserve_manifest_id(&self) -> Result<u64> {
+        let mut st = self.lock_state_write()?;
+        let min_manifest_id = st
+            .manifest_id
+            .checked_add(1)
+            .ok_or_else(|| StrataError::Internal("manifest file ID space exhausted".to_string()))?;
+        let id = st.next_file_id.max(min_manifest_id);
         st.next_file_id = id
             .checked_add(1)
             .ok_or_else(|| StrataError::Internal("file ID space exhausted".to_string()))?;
@@ -794,6 +864,7 @@ impl LsmEngineInner {
                 key,
                 value,
             };
+            ws.wal_is_fresh_empty = false;
             let append_res = match ws.wal_writer.as_mut() {
                 Some(wal) => wal.append(&record),
                 None => Err(StrataError::Io("WAL writer is closed".to_string())),
@@ -875,6 +946,7 @@ impl LsmEngineInner {
         }
 
         ws.wal_writer = Some(new_wal);
+        ws.wal_is_fresh_empty = true;
         Ok(())
     }
 
@@ -985,6 +1057,15 @@ impl LsmEngineInner {
         };
 
         let (new_manifest_id, post_commit_err) = if needs_manifest_commit {
+            let reserved_id = match self.reserve_manifest_id() {
+                Ok(id) => id,
+                Err(err) => {
+                    drop(new_level_files);
+                    remove_files_best_effort(&self.dir, &created_paths);
+                    return Err(err);
+                }
+            };
+            candidate.next_file_id = reserved_id;
             match Manifest::commit_snapshot_with_sync(
                 &self.dir,
                 &mut candidate,
@@ -1013,6 +1094,11 @@ impl LsmEngineInner {
         };
 
         let did_write_sst = !new_level_files.is_empty();
+        if let Some(ref err) = post_commit_err {
+            // Latch fatal error strictly BEFORE acquiring state.write()/bg_mutex,
+            // setting bg.stop = true, or notifying stall_cond/bg_cond (M3-3).
+            self.record_fatal_error(err);
+        }
         {
             let mut st = self.lock_state_write()?;
             for _ in 0..to_flush.len() {
@@ -1037,6 +1123,7 @@ impl LsmEngineInner {
                 bg.pending_flush = !st.immutables.is_empty();
                 if post_commit_err.is_some() {
                     bg.stop = true;
+                    self.bg_cond.notify_all();
                 } else if should_compact {
                     bg.pending_compaction = true;
                     self.bg_cond.notify_one();
@@ -1046,7 +1133,6 @@ impl LsmEngineInner {
         }
 
         if let Some(err) = post_commit_err {
-            self.latch_fatal_error(&err);
             return Err(err);
         }
 
@@ -1136,9 +1222,17 @@ impl LsmEngineInner {
             for edit in output.into_version_edits()? {
                 vs.apply_edit(edit)?;
             }
-            vs.apply_edit(VersionEdit::SetNextFileId(st.next_file_id))?;
             vs
         };
+        let reserved_id = match self.reserve_manifest_id() {
+            Ok(id) => id,
+            Err(err) => {
+                drop(new_level_files);
+                remove_files_best_effort(&self.dir, &created_paths);
+                return Err(err);
+            }
+        };
+        candidate.next_file_id = reserved_id;
 
         let (new_manifest_id, post_commit_err) = match Manifest::commit_snapshot_with_sync(
             &self.dir,
@@ -1189,6 +1283,14 @@ impl LsmEngineInner {
                 sort_l0_files(&mut st.levels[0]);
             } else {
                 sort_non_l0_files(&mut st.levels[output.output_level]);
+            }
+            let bottom = st.levels.len() - 1;
+            if output.output_level == bottom {
+                if st.levels[bottom].len() == 1 && !output.is_trivial_move {
+                    st.clean_bottom_sst_id = Some(st.levels[bottom][0].meta.file_id);
+                } else {
+                    st.clean_bottom_sst_id = None;
+                }
             }
             #[cfg(debug_assertions)]
             debug_assert_levels_sorted(&st.levels);
@@ -1249,14 +1351,14 @@ fn bg_loop(inner: Arc<LsmEngineInner>) {
 
         let result: Result<()> = (|| {
             let _compact_guard = inner.lock_compaction()?;
-            if inner.closed.load(Ordering::Acquire) {
+            if inner.closed.load(Ordering::Acquire) || inner.bg_failed.load(Ordering::Acquire) {
                 return Ok(());
             }
             if do_flush {
                 inner.flush_immutables_locked()?;
             }
             loop {
-                if inner.closed.load(Ordering::Acquire) {
+                if inner.closed.load(Ordering::Acquire) || inner.bg_failed.load(Ordering::Acquire) {
                     break;
                 }
                 let task = {
@@ -2204,6 +2306,228 @@ mod tests {
         assert_eq!(reopened.get(b"k2")?, Some(b"v2".to_vec()));
         assert_eq!(reopened.get(b"k3")?, Some(b"v3".to_vec()));
         assert_eq!(reopened.get(b"k4")?, None);
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn bg_loop_aborts_immediately_when_bg_failed_latched_while_waiting_on_compaction_lock(
+    ) -> Result<()> {
+        use std::time::{Duration, Instant};
+
+        let dir = TempDir::new("m3_2_bg_abort");
+        let opts = LsmOptions {
+            memtable_size_bytes: 64 * 1024,
+            max_immutable_memtables: 4,
+            l0_compaction_trigger: 1,
+            max_levels: 4,
+            enable_background_compaction: true,
+            ..LsmOptions::default()
+        };
+        let engine = LsmEngine::open_with_options(dir.path(), opts)?;
+
+        // Hold compaction_lock so bg_loop wakes, consumes pending_flush, and blocks on it.
+        let compact_guard = engine.inner.lock_compaction()?;
+        engine.put(b"k1".to_vec(), b"v1".to_vec())?;
+        {
+            let mut ws = engine.inner.lock_write()?;
+            engine.inner.rotate_wal_and_freeze_locked(&mut ws)?;
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let consumed = {
+                let bg = engine.inner.lock_bg()?;
+                !bg.pending_flush
+            };
+            if consumed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "bg_loop never consumed pending_flush"
+            );
+            thread::yield_now();
+        }
+
+        // Foreground flush hits PostCommitSync while bg_loop waits on compaction_lock.
+        let flush_res = engine.inner.flush_immutables_locked_with(&|_| {
+            Err(StrataError::Io("injected post-commit".to_string()))
+        });
+        assert!(matches!(flush_res, Err(StrataError::Io(_))));
+        assert!(engine.inner.bg_failed.load(Ordering::Acquire));
+
+        // Queue a second immutable so bg_loop would flush/compact if it ignored bg_failed.
+        {
+            let mut ws = engine.inner.lock_write()?;
+            let mem = Arc::clone(&engine.inner.lock_state_read()?.active_memtable.mem);
+            mem.put(b"k2".to_vec(), b"v2".to_vec(), 1);
+            engine.inner.lock_state_write()?.next_seq = 2;
+            engine.inner.rotate_wal_and_freeze_locked(&mut ws)?;
+        }
+
+        let (manifest_before, flushes_before, compactions_before, l0_before) = {
+            let st = engine.inner.lock_state_read()?;
+            (
+                st.manifest_id,
+                st.flushes_completed,
+                st.compactions_completed,
+                st.levels[0].len(),
+            )
+        };
+
+        drop(compact_guard);
+
+        // Join bg thread cleanly without calling shutdown()'s closed=true first,
+        // proving it exited strictly because bg_failed was latched.
+        let handle = engine
+            .bg_handle
+            .lock()
+            .expect("bg_handle")
+            .take()
+            .expect("bg thread present");
+        handle.join().expect("bg thread panicked");
+
+        let (manifest_after, flushes_after, compactions_after, l0_after) = {
+            let st = engine.inner.lock_state_read()?;
+            (
+                st.manifest_id,
+                st.flushes_completed,
+                st.compactions_completed,
+                st.levels[0].len(),
+            )
+        };
+        assert_eq!(manifest_after, manifest_before);
+        assert_eq!(flushes_after, flushes_before);
+        assert_eq!(compactions_after, compactions_before);
+        assert_eq!(l0_after, l0_before);
+        assert!(engine.close().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn flush_post_commit_sync_latches_bg_failed_before_waking_stalled_writers() -> Result<()> {
+        use std::sync::Barrier;
+
+        for iter in 0..20 {
+            let dir = TempDir::new(&format!("m3_3_stall_{iter}"));
+            let opts = LsmOptions {
+                memtable_size_bytes: 64 * 1024,
+                max_immutable_memtables: 1,
+                enable_background_compaction: true,
+                ..LsmOptions::default()
+            };
+            let engine = LsmEngine::open_with_options(dir.path(), opts.clone())?;
+            let compact_guard = engine.inner.lock_compaction()?;
+
+            engine.put(b"k1".to_vec(), b"v1".to_vec())?;
+            {
+                let mut ws = engine.inner.lock_write()?;
+                engine.inner.rotate_wal_and_freeze_locked(&mut ws)?;
+            }
+
+            let inner_obs = Arc::clone(&engine.inner);
+            let obs_ready = Arc::new(Barrier::new(2));
+            let obs_ready_c = Arc::clone(&obs_ready);
+            let observer = thread::spawn(move || {
+                let mut bg = inner_obs.lock_bg().expect("bg lock");
+                obs_ready_c.wait();
+                while !bg.stop && bg.immutable_count >= 1 {
+                    bg = inner_obs.stall_cond.wait(bg).expect("stall_cond wait");
+                    // The instant stall_cond wakes after PostCommitSync, bg_failed & bg_error
+                    // MUST already be visible.
+                    if bg.stop {
+                        assert!(
+                            inner_obs.bg_failed.load(Ordering::Acquire),
+                            "observer saw bg.stop=true while bg_failed=false"
+                        );
+                        assert!(
+                            inner_obs.bg_error.lock().expect("bg_error").is_some(),
+                            "observer saw bg.stop=true with empty bg_error"
+                        );
+                    }
+                }
+            });
+            obs_ready.wait();
+
+            let inner_writer = Arc::clone(&engine.inner);
+            let writer = thread::spawn(move || {
+                inner_writer.write_mutation(KeyKind::Put, b"late".to_vec(), b"v".to_vec())
+            });
+
+            // Wait briefly until both observer and writer are parked on stall_cond.
+            thread::sleep(std::time::Duration::from_millis(10));
+
+            let flush_res = engine.inner.flush_immutables_locked_with(&|_| {
+                Err(StrataError::Io("injected post-commit".to_string()))
+            });
+            assert!(matches!(flush_res, Err(StrataError::Io(_))));
+            drop(compact_guard);
+
+            observer.join().expect("observer panicked");
+            let writer_res = writer.join().expect("writer panicked");
+            assert!(
+                matches!(writer_res, Err(StrataError::Io(_))),
+                "woken writer must fail on PostCommitSync, got {writer_res:?}"
+            );
+            assert_eq!(engine.get(b"late")?, None);
+            assert!(matches!(engine.close(), Err(StrataError::Io(_))));
+
+            let reopened = LsmEngine::open_with_options(dir.path(), opts)?;
+            assert_eq!(reopened.get(b"k1")?, Some(b"v1".to_vec()));
+            assert_eq!(reopened.get(b"late")?, None);
+            reopened.close()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sequence_number_near_u64_max_boundary() -> Result<()> {
+        let dir = TempDir::new("seq_u64_max");
+        let opts = LsmOptions {
+            memtable_size_bytes: 64 * 1024,
+            enable_background_compaction: false,
+            ..LsmOptions::default()
+        };
+
+        // Seed Manifest with next_seq = u64::MAX - 2.
+        let mut initial = VersionState::new(opts.max_levels)?;
+        initial.next_file_id = 1;
+        initial.next_seq = u64::MAX - 2;
+        initial.min_wal_id = 0;
+        Manifest::commit_snapshot(dir.path(), &mut initial, None)
+            .map_err(ManifestCommitError::into_error)?;
+
+        let engine = LsmEngine::open_with_options(dir.path(), opts.clone())?;
+        assert_eq!(engine.stats().next_seq, u64::MAX - 2);
+
+        engine.put(b"a".to_vec(), b"1".to_vec())?;
+        assert_eq!(engine.stats().next_seq, u64::MAX - 1);
+        engine.put(b"b".to_vec(), b"2".to_vec())?;
+        assert_eq!(engine.stats().next_seq, u64::MAX);
+
+        let err = engine
+            .put(b"c".to_vec(), b"3".to_vec())
+            .expect_err("3rd write must overflow seq");
+        assert!(
+            matches!(err, StrataError::Internal(ref msg) if msg.contains("sequence number overflow")),
+            "unexpected overflow error: {err:?}"
+        );
+        assert_eq!(engine.stats().next_seq, u64::MAX);
+        assert_eq!(engine.get(b"a")?, Some(b"1".to_vec()));
+        assert_eq!(engine.get(b"b")?, Some(b"2".to_vec()));
+        assert_eq!(engine.get(b"c")?, None);
+        engine.close()?;
+
+        let reopened = LsmEngine::open_with_options(dir.path(), opts)?;
+        assert_eq!(reopened.stats().next_seq, u64::MAX);
+        assert_eq!(reopened.get(b"a")?, Some(b"1".to_vec()));
+        assert_eq!(reopened.get(b"b")?, Some(b"2".to_vec()));
+        assert_eq!(reopened.get(b"c")?, None);
+        assert!(matches!(
+            reopened.put(b"c".to_vec(), b"3".to_vec()),
+            Err(StrataError::Internal(ref msg)) if msg.contains("sequence number overflow")
+        ));
         reopened.close()?;
         Ok(())
     }

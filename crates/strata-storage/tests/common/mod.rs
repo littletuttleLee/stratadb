@@ -961,12 +961,17 @@ pub const SIGKILL_SENTINEL: &str = "@@SIGKILL@@";
 #[cfg(unix)]
 pub struct ChildGuard {
     child: Option<std::process::Child>,
+    stdout: Option<io::BufReader<std::process::ChildStdout>>,
 }
 
 #[cfg(unix)]
 impl ChildGuard {
-    pub fn new(child: std::process::Child) -> Self {
-        Self { child: Some(child) }
+    pub fn new(mut child: std::process::Child) -> Self {
+        let stdout = child.stdout.take().map(io::BufReader::new);
+        Self {
+            child: Some(child),
+            stdout,
+        }
     }
 
     pub fn kill_and_reap(&mut self) -> std::process::ExitStatus {
@@ -975,11 +980,9 @@ impl ChildGuard {
             .take()
             .expect("ChildGuard::kill_and_reap called more than once");
         let _ = child.kill();
-        child.wait().expect("failed to reap SIGKILL child")
-    }
-
-    pub fn stdout_mut(&mut self) -> Option<&mut std::process::ChildStdout> {
-        self.child.as_mut().and_then(|c| c.stdout.as_mut())
+        let status = child.wait().expect("failed to reap SIGKILL child");
+        self.stdout = None;
+        status
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
@@ -1023,10 +1026,14 @@ pub fn spawn_sigkill_child(
 }
 
 #[cfg(unix)]
-pub fn read_next_sigkill_payload(reader: &mut impl BufRead, guard: &mut ChildGuard) -> String {
+pub fn read_next_sigkill_payload(guard: &mut ChildGuard) -> String {
     let mut line = String::new();
     loop {
         line.clear();
+        let reader = guard
+            .stdout
+            .as_mut()
+            .expect("SIGKILL child stdout pipe missing");
         let n = reader
             .read_line(&mut line)
             .expect("failed reading SIGKILL child stdout");

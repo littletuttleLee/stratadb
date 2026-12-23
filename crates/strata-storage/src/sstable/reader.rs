@@ -7,14 +7,20 @@ use strata_common::{Result, StrataError, Value};
 
 use crate::bloom::{BloomFilter, BLOOM_HEADER_SIZE, BLOOM_MAX_BYTES};
 use crate::cache::BlockCache;
-use crate::key::{compare_internal_key, InternalKey, InternalKeyRef, KeyKind, SequenceNumber};
+use crate::key::{
+    compare_internal_key, InternalKey, InternalKeyRef, KeyKind, SequenceNumber, MAX_USER_KEY_LEN,
+};
+use crate::manifest::open_regular_file_checked;
 use crate::sstable::block::{verify_block_trailer, Block};
 use crate::sstable::format::{
     BlockHandle, Footer, SST_BLOCK_TRAILER_SIZE, SST_FOOTER_SIZE, SST_MIN_DATA_OR_INDEX_BLOCK_SIZE,
 };
+use crate::wal::MAX_VALUE_LEN;
 
 const MAX_FILTER_BLOCK_SIZE: u64 =
     (BLOOM_MAX_BYTES + BLOOM_HEADER_SIZE + SST_BLOCK_TRAILER_SIZE) as u64;
+const MAX_INDEX_BLOCK_SIZE: u64 = 64 * 1024 * 1024;
+const MAX_DATA_BLOCK_SIZE: u64 = (MAX_USER_KEY_LEN + MAX_VALUE_LEN + 1024 * 1024) as u64;
 
 /// Zero-`unsafe` cross-platform positional file reader (`Send + Sync`).
 #[cfg(unix)]
@@ -145,7 +151,13 @@ impl SstReader {
         cache: Option<Arc<BlockCache>>,
     ) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let file = File::open(&path)?;
+        let label = format!("SSTable file {}", path.display());
+        let file = open_regular_file_checked(&path, &label)?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("SSTable file not found: {}", path.display()),
+            )
+        })?;
         let file_size = file.metadata()?.len();
         if file_size < SST_FOOTER_SIZE as u64 {
             return Err(StrataError::Corruption(format!(
@@ -167,6 +179,12 @@ impl SstReader {
         };
 
         // 2. Load & validate non-empty Index Block (bypassing cache).
+        if footer.index_handle.size > MAX_INDEX_BLOCK_SIZE {
+            return Err(StrataError::Corruption(format!(
+                "SSTable index block exceeds maximum size: {} > {MAX_INDEX_BLOCK_SIZE}",
+                footer.index_handle.size
+            )));
+        }
         let index_raw = read_block_raw(&file, footer.index_handle)?;
         let index_block = Block::decode_verified(index_raw)?;
         if index_block.is_empty() {
@@ -198,6 +216,12 @@ impl SstReader {
             if handle.size < SST_MIN_DATA_OR_INDEX_BLOCK_SIZE as u64 {
                 return Err(StrataError::Corruption(format!(
                     "SSTable data block {i} too small: {} < {SST_MIN_DATA_OR_INDEX_BLOCK_SIZE}",
+                    handle.size
+                )));
+            }
+            if handle.size > MAX_DATA_BLOCK_SIZE {
+                return Err(StrataError::Corruption(format!(
+                    "SSTable data block {i} exceeds maximum size: {} > {MAX_DATA_BLOCK_SIZE}",
                     handle.size
                 )));
             }
@@ -1286,6 +1310,121 @@ mod tests {
             SstReader::open(&path, 60, 0, None),
             Err(StrataError::Corruption(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn open_rejects_oversized_index_block_before_allocating() -> Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = TempDir::new("huge_index");
+        let path = dir.path().join(sst_file_name(61));
+        let idx_size = MAX_INDEX_BLOCK_SIZE + 1;
+        let footer = Footer::new(
+            BlockHandle {
+                offset: 0,
+                size: idx_size,
+            },
+            BlockHandle { offset: 0, size: 0 },
+        )
+        .encode();
+
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&path)?;
+        file.seek(SeekFrom::Start(idx_size))?;
+        file.write_all(&footer)?;
+        file.flush()?;
+        drop(file);
+
+        assert!(matches!(
+            SstReader::open(&path, 61, 0, None),
+            Err(StrataError::Corruption(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn open_rejects_oversized_data_block_before_allocating() -> Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = TempDir::new("huge_data");
+        let path = dir.path().join(sst_file_name(62));
+        let data_size = MAX_DATA_BLOCK_SIZE + 1;
+
+        let mut idx = BlockBuilder::new();
+        idx.add_index_entry(
+            InternalKeyRef::new(b"a", 1, KeyKind::Put),
+            BlockHandle {
+                offset: 0,
+                size: data_size,
+            },
+        )?;
+        let idx_bytes = idx.finish()?;
+        let footer = Footer::new(
+            BlockHandle {
+                offset: data_size,
+                size: idx_bytes.len() as u64,
+            },
+            BlockHandle { offset: 0, size: 0 },
+        )
+        .encode();
+
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&path)?;
+        file.seek(SeekFrom::Start(data_size))?;
+        file.write_all(&idx_bytes)?;
+        file.write_all(&footer)?;
+        file.flush()?;
+        drop(file);
+
+        assert!(matches!(
+            SstReader::open(&path, 62, 0, None),
+            Err(StrataError::Corruption(_))
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_rejects_fifo_and_symlink_without_blocking() -> Result<()> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = TempDir::new("sst_fifo");
+        let fifo = dir.path().join(sst_file_name(63));
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let fifo_c = fifo.clone();
+        let (tx, rx) = mpsc::channel();
+        let h = std::thread::spawn(move || {
+            let res = SstReader::open(&fifo_c, 63, 0, None);
+            let _ = tx.send(res.err());
+        });
+        let err = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("SstReader::open blocked on FIFO");
+        h.join().expect("thread panicked");
+        assert!(matches!(err, Some(StrataError::Corruption(_))));
+
+        let real = dir.path().join("real.sst");
+        std::fs::write(&real, b"")?;
+        let link = dir.path().join(sst_file_name(64));
+        std::os::unix::fs::symlink(&real, &link)?;
+        assert!(matches!(
+            SstReader::open(&link, 64, 0, None),
+            Err(StrataError::Corruption(_))
+        ));
+
         Ok(())
     }
 }

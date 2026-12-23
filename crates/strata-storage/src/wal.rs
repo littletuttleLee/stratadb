@@ -6,6 +6,7 @@ use strata_common::{Result, StrataError};
 
 use crate::checksum::crc32c;
 use crate::key::{KeyKind, SequenceNumber, MAX_USER_KEY_LEN};
+use crate::manifest::open_regular_file_checked;
 
 /// Fixed WAL frame header size: `payload_len (4) + crc32c (4)`.
 pub const WAL_HEADER_SIZE: usize = 8;
@@ -292,7 +293,13 @@ pub struct WalReader {
 impl WalReader {
     /// Opens a WAL segment read-only from offset `0`.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path)?;
+        let label = format!("WAL file {}", path.display());
+        let file = open_regular_file_checked(path, &label)?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("WAL file not found: {}", path.display()),
+            )
+        })?;
         let file_len = file.metadata()?.len();
         Ok(Self {
             reader: BufReader::new(file),
@@ -421,6 +428,7 @@ pub struct WalWriter {
     wal_id: u64,
     file_size: u64,
     sync_on_write: bool,
+    dirty: bool,
 }
 
 impl WalWriter {
@@ -439,6 +447,7 @@ impl WalWriter {
             wal_id,
             file_size: 0,
             sync_on_write,
+            dirty: false,
         })
     }
 
@@ -449,12 +458,30 @@ impl WalWriter {
     /// are never appended after a torn EOF tail.
     pub fn open_append(path: impl AsRef<Path>, wal_id: u64, sync_on_write: bool) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if !meta.is_file() {
+                    return Err(StrataError::Corruption(format!(
+                        "WAL file {} is not a regular file",
+                        path.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         let mut file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(false)
             .read(false)
             .open(&path)?;
+        if !file.metadata()?.is_file() {
+            return Err(StrataError::Corruption(format!(
+                "WAL file {} is not a regular file",
+                path.display()
+            )));
+        }
         let file_size = file.seek(SeekFrom::End(0))?;
         Ok(Self {
             file,
@@ -462,6 +489,7 @@ impl WalWriter {
             wal_id,
             file_size,
             sync_on_write,
+            dirty: true,
         })
     }
 
@@ -477,15 +505,21 @@ impl WalWriter {
             .ok_or_else(|| StrataError::Internal("WAL file size overflow".to_string()))?;
         self.file.write_all(&frame)?;
         self.file_size = new_size;
+        self.dirty = true;
         if self.sync_on_write {
             self.file.sync_all()?;
+            self.dirty = false;
         }
         Ok(())
     }
 
-    /// Flushes and fsyncs the underlying WAL file.
+    /// Flushes and fsyncs the underlying WAL file if there are unsynced writes.
     pub fn sync(&mut self) -> Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
         self.file.sync_all()?;
+        self.dirty = false;
         Ok(())
     }
 
@@ -507,6 +541,11 @@ impl WalWriter {
     /// Returns whether every [`Self::append`] calls `sync_all()`.
     pub fn sync_on_write(&self) -> bool {
         self.sync_on_write
+    }
+
+    /// Returns `true` if there may be unsynced bytes in this WAL segment.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
     }
 }
 
@@ -918,6 +957,101 @@ mod tests {
         assert_eq!(reader.next_record()?, Some(r1));
         assert_eq!(reader.next_record()?, None);
         assert_eq!(reader.next_record()?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn wal_writer_dirty_flag_transitions_and_clean_sync() -> Result<()> {
+        let dir = TempDir::new("dirty_flag");
+        let path = dir.path().join(wal_file_name(10));
+
+        // Freshly created writer starts clean; sync on clean writer succeeds.
+        let mut w = WalWriter::create(&path, 10, false)?;
+        assert!(!w.is_dirty());
+        w.sync()?;
+        assert!(!w.is_dirty());
+
+        // Unsynced append marks dirty; explicit sync clears dirty.
+        w.append(&WalRecord::put(1, b"k1".to_vec(), b"v1".to_vec()))?;
+        assert!(w.is_dirty());
+        w.sync()?;
+        assert!(!w.is_dirty());
+        drop(w);
+
+        // sync_on_write=true keeps dirty cleared after append succeeds.
+        let path_sync = dir.path().join(wal_file_name(11));
+        let mut ws = WalWriter::create(&path_sync, 11, true)?;
+        assert!(!ws.is_dirty());
+        ws.append(&WalRecord::put(2, b"k2".to_vec(), b"v2".to_vec()))?;
+        assert!(!ws.is_dirty());
+        drop(ws);
+
+        // open_append conservatively starts dirty until synced.
+        let mut wa = WalWriter::open_append(&path, 10, false)?;
+        assert!(wa.is_dirty());
+        wa.sync()?;
+        assert!(!wa.is_dirty());
+        drop(wa);
+
+        let r1 = wal_replay(&path, ReplayFilter::All, false)?;
+        assert_eq!(r1.records.len(), 1);
+        let r2 = wal_replay(&path_sync, ReplayFilter::All, false)?;
+        assert_eq!(r2.records.len(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wal_reader_and_writer_reject_fifo_without_blocking() -> Result<()> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = TempDir::new("fifo");
+        let fifo = dir.path().join(wal_file_name(99));
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let fifo_r = fifo.clone();
+        let (tx_r, rx_r) = mpsc::channel();
+        let h_r = std::thread::spawn(move || {
+            let res = WalReader::open(&fifo_r);
+            let _ = tx_r.send(res.err());
+        });
+        let err_r = rx_r
+            .recv_timeout(Duration::from_secs(2))
+            .expect("WalReader::open blocked on FIFO");
+        h_r.join().expect("reader thread panicked");
+        assert!(matches!(err_r, Some(StrataError::Corruption(_))));
+
+        let fifo_w = fifo.clone();
+        let (tx_w, rx_w) = mpsc::channel();
+        let h_w = std::thread::spawn(move || {
+            let res = WalWriter::open_append(&fifo_w, 99, false);
+            let _ = tx_w.send(res.err());
+        });
+        let err_w = rx_w
+            .recv_timeout(Duration::from_secs(2))
+            .expect("WalWriter::open_append blocked on FIFO");
+        h_w.join().expect("writer thread panicked");
+        assert!(matches!(err_w, Some(StrataError::Corruption(_))));
+
+        // Symlink to a regular WAL file must also be rejected.
+        let target = dir.path().join("real.wal");
+        std::fs::write(&target, b"")?;
+        let link = dir.path().join(wal_file_name(100));
+        std::os::unix::fs::symlink(&target, &link)?;
+        assert!(matches!(
+            WalReader::open(&link),
+            Err(StrataError::Corruption(_))
+        ));
+        assert!(matches!(
+            WalWriter::open_append(&link, 100, false),
+            Err(StrataError::Corruption(_))
+        ));
+
         Ok(())
     }
 }

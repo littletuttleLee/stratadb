@@ -1094,6 +1094,8 @@ fn t2_f03_02_multilevel_background_compaction_no_zombies() {
     let mut expected = BTreeMap::new();
     let mut rng = SplitMix64::new(0x20302);
 
+    let mut bg_compactions = 0u64;
+
     // Phase 1: spill across multiple levels.
     {
         let engine = LsmEngine::open_with_options(dir.path(), opts.clone()).unwrap();
@@ -1107,6 +1109,7 @@ fn t2_f03_02_multilevel_background_compaction_no_zombies() {
             }
         }
         assert_engine_matches_map(&engine, &expected);
+        bg_compactions += engine.stats().compactions_completed;
         engine.close().unwrap();
     }
 
@@ -1130,12 +1133,18 @@ fn t2_f03_02_multilevel_background_compaction_no_zombies() {
         }
         engine.flush().unwrap();
         assert_engine_matches_map(&engine, &expected);
+        bg_compactions += engine.stats().compactions_completed;
         engine.close().unwrap();
     }
 
-    // Phase 3: reopen, verify no zombies, full compact, reopen again.
+    // Phase 3: reopen, verify background compaction ran, verify no zombies, full compact, reopen again.
     {
         let engine = LsmEngine::open_with_options(dir.path(), opts.clone()).unwrap();
+        let pre_compact_l1_plus: usize = engine.stats().level_file_counts[1..].iter().sum();
+        assert!(
+            bg_compactions > 0 || pre_compact_l1_plus > 0,
+            "expected background compaction before manual compact (bg_compactions={bg_compactions}, pre_compact_l1_plus={pre_compact_l1_plus})"
+        );
         assert_engine_matches_map(&engine, &expected);
         engine.compact().unwrap();
         assert_engine_matches_map(&engine, &expected);

@@ -590,7 +590,7 @@ impl std::fmt::Display for ManifestCommitError {
 
 impl std::error::Error for ManifestCommitError {}
 
-fn open_regular_file_checked(path: &Path, label: &str) -> Result<Option<File>> {
+pub(crate) fn open_regular_file_checked(path: &Path, label: &str) -> Result<Option<File>> {
     let pre_meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),

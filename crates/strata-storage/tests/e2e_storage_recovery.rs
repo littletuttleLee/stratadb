@@ -1898,46 +1898,9 @@ fn t4_03_crash_during_compaction_and_flush_recovery() {
 mod sigkill {
     use super::*;
     use common::{
-        hex_decode, hex_encode, kill_and_assert_sigkill, spawn_sigkill_child, write_sigkill_line,
-        ChildGuard, SIGKILL_SENTINEL,
+        hex_decode, hex_encode, kill_and_assert_sigkill, read_next_sigkill_payload,
+        spawn_sigkill_child, write_sigkill_line,
     };
-    use std::io::Read;
-
-    /// Reads one sentinel-framed line directly from `guard.stdout_mut()` without
-    /// holding a simultaneous `BufReader` borrow across `guard.try_wait()`.
-    fn read_next_payload(guard: &mut ChildGuard) -> String {
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            let stdout = guard
-                .stdout_mut()
-                .expect("SIGKILL child stdout pipe missing");
-            loop {
-                let mut byte = [0u8; 1];
-                let n = stdout
-                    .read(&mut byte)
-                    .expect("failed reading SIGKILL child stdout");
-                if n == 0 {
-                    if line.is_empty() {
-                        let status = guard.try_wait().ok().flatten();
-                        panic!(
-                            "SIGKILL child closed stdout (early EOF) before emitting {SIGKILL_SENTINEL} line (status: {status:?})"
-                        );
-                    }
-                    break;
-                }
-                if byte[0] == b'\n' {
-                    break;
-                }
-                line.push(byte[0]);
-            }
-            let text = String::from_utf8_lossy(&line);
-            let trimmed = text.trim_end_matches('\r');
-            if let Some((_, payload)) = trimmed.split_once(SIGKILL_SENTINEL) {
-                return payload.to_string();
-            }
-        }
-    }
 
     fn env_sigkill_role(expected: &str) -> Option<(PathBuf, u64)> {
         let role = std::env::var("STRATADB_E2E_SIGKILL_ROLE").ok()?;
@@ -2078,7 +2041,7 @@ mod sigkill {
         };
         let mut opts = recovery_opts(seed, true);
         opts.enable_background_compaction = true;
-        opts.memtable_size_bytes = 8 * 1024;
+        opts.memtable_size_bytes = 2 * 1024;
         opts.l0_compaction_trigger = 2;
         let eng = Arc::new(LsmEngine::open_with_options(&dir, opts).expect("child open failed"));
 
@@ -2096,17 +2059,17 @@ mod sigkill {
                         hex_encode(&v)
                     ));
                     if idx > 0 && idx.is_multiple_of(20) {
-                        let _ = eng_c.flush();
+                        eng_c.flush().expect("worker flush failed");
                     }
                     if idx > 0 && idx.is_multiple_of(40) {
-                        let _ = eng_c.compact();
+                        eng_c.compact().expect("worker compact failed");
                     }
                     idx += 1;
                 }
             }));
         }
-        for h in handles {
-            let _ = h.join();
+        if let Some(h) = handles.into_iter().next() {
+            h.join().expect("worker panicked");
         }
     }
 
@@ -2182,9 +2145,9 @@ mod sigkill {
                 ));
             }
             if op_idx == 15 {
-                let _ = eng.flush();
+                eng.flush().expect("child flush failed");
             } else if op_idx == 30 {
-                let _ = eng.compact();
+                eng.compact().expect("child compact failed");
             }
             op_idx += 1;
         }
@@ -2206,7 +2169,7 @@ mod sigkill {
         );
         let mut acked = BTreeMap::new();
         while acked.len() < 25 {
-            let line = read_next_payload(&mut guard);
+            let line = read_next_sigkill_payload(&mut guard);
             let parts: Vec<&str> = line.splitn(5, ':').collect();
             if parts.len() == 5 && parts[0] == "ACK" && parts[1] == "PUT" {
                 let k = hex_decode(parts[3]).expect("bad key hex");
@@ -2251,7 +2214,7 @@ mod sigkill {
         let mut flushed_1 = false;
         let mut flushed_2 = false;
         loop {
-            let line = read_next_payload(&mut guard);
+            let line = read_next_sigkill_payload(&mut guard);
             if line == "FLUSHED:1" {
                 flushed_1 = true;
             } else if line == "FLUSHED:2" {
@@ -2266,6 +2229,7 @@ mod sigkill {
         let reopened = LsmEngine::open_with_options(tmp.path(), recovery_opts(seed, false))
             .expect("reopen after SIGKILL failed");
         let actual: BTreeMap<Vec<u8>, Vec<u8>> = reopened.scan_all().unwrap().into_iter().collect();
+        let mut flushed_keys = std::collections::BTreeSet::new();
         for batch in 1u64..=2 {
             for idx in 0u64..50 {
                 let (k, v) = t1_f13_05_kv(seed, batch, idx);
@@ -2274,14 +2238,20 @@ mod sigkill {
                     Some(&v),
                     "flushed batch {batch} idx {idx} missing or corrupt"
                 );
+                flushed_keys.insert(k);
             }
         }
         for (k, v) in &actual {
+            if flushed_keys.contains(k) {
+                continue;
+            }
             let s = std::str::from_utf8(k).expect("utf8 key");
             if let Some(rest) = s.strip_prefix("b3_k") {
                 let idx: u64 = rest.parse().expect("idx parse");
                 let (_, exp_v) = t1_f13_05_kv(seed, 3, idx);
                 assert_eq!(v, &exp_v, "unflushed batch 3 idx {idx} corrupt");
+            } else {
+                panic!("unexpected key {s:?}");
             }
         }
         reopened.close().unwrap();
@@ -2297,7 +2267,7 @@ mod sigkill {
             tmp.path(),
             seed,
         );
-        let line = read_next_payload(&mut guard);
+        let line = read_next_sigkill_payload(&mut guard);
         assert_eq!(line, "OPENED");
         kill_and_assert_sigkill(&mut guard);
 
@@ -2318,12 +2288,15 @@ mod sigkill {
             seed,
         );
         let mut acked = BTreeMap::new();
-        while acked.len() < 40 {
-            let line = read_next_payload(&mut guard);
+        let mut max_idx = 0u64;
+        while acked.len() < 90 || max_idx < 41 {
+            let line = read_next_sigkill_payload(&mut guard);
             let parts: Vec<&str> = line.splitn(5, ':').collect();
             if parts.len() == 5 && parts[0] == "ACK" && parts[1] == "PUT" {
+                let idx: u64 = parts[2].parse().expect("bad idx");
                 let k = hex_decode(parts[3]).expect("bad key hex");
                 let v = hex_decode(parts[4]).expect("bad val hex");
+                max_idx = max_idx.max(idx);
                 acked.insert(k, v);
             }
         }
@@ -2368,7 +2341,7 @@ mod sigkill {
             let mut last_acked_op = 0u64;
             let mut count = 0usize;
             while count < 30 {
-                let line = read_next_payload(&mut guard);
+                let line = read_next_sigkill_payload(&mut guard);
                 let parts: Vec<&str> = line.splitn(5, ':').collect();
                 if parts[0] == "ACK" {
                     last_acked_op = parts[2].parse().unwrap();
@@ -2414,7 +2387,7 @@ mod sigkill {
             );
             let mut flushed = false;
             loop {
-                let line = read_next_payload(&mut guard);
+                let line = read_next_sigkill_payload(&mut guard);
                 if line == "FLUSHED:1" {
                     flushed = true;
                 } else if line == "UNFLUSHED:2:10" {
@@ -2428,16 +2401,23 @@ mod sigkill {
                 .expect("reopen unsync child failed");
             let actual: BTreeMap<Vec<u8>, Vec<u8>> =
                 reopened.scan_all().unwrap().into_iter().collect();
+            let mut flushed_keys = std::collections::BTreeSet::new();
             for idx in 0u64..30 {
                 let (k, v) = t3_09_unsync_kv(seed, 1, idx);
                 assert_eq!(actual.get(&k), Some(&v), "flushed key {idx} missing");
+                flushed_keys.insert(k);
             }
             for (k, v) in &actual {
+                if flushed_keys.contains(k) {
+                    continue;
+                }
                 let s = std::str::from_utf8(k).expect("utf8 key");
                 if let Some(rest) = s.strip_prefix("u2_") {
                     let idx: u64 = rest.parse().unwrap();
                     let (_, exp_v) = t3_09_unsync_kv(seed, 2, idx);
                     assert_eq!(v, &exp_v, "unflushed batch 2 key {idx} corrupt");
+                } else {
+                    panic!("unexpected key {s:?}");
                 }
             }
             reopened.close().unwrap();
@@ -2461,7 +2441,7 @@ mod sigkill {
             let mut last_acked_op = 0u64;
             let mut acks = 0usize;
             while acks < target_acks {
-                let line = read_next_payload(&mut guard);
+                let line = read_next_sigkill_payload(&mut guard);
                 let parts: Vec<&str> = line.splitn(5, ':').collect();
                 if parts[0] == "ACK" {
                     last_acked_op = parts[2].parse().unwrap();

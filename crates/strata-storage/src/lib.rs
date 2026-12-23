@@ -5,6 +5,8 @@
 //! LSM-Tree engine with SkipList MemTable, CRC32C WAL, SSTables, Bloom filters,
 //! LRU block cache, and leveled compaction.
 
+#![forbid(unsafe_code)]
+
 pub mod bloom;
 pub mod cache;
 pub mod checksum;

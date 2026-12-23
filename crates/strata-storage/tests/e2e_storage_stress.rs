@@ -941,20 +941,24 @@ fn t2_f12_02_fd_leak_compaction_peak() {
             let in_session = count_open_fds_under(&cycle_dir);
             max_in_session_fds = max_in_session_fds.max(in_session);
             assert!(
-                in_session < 256,
+                in_session < 64,
                 "cycle {cycle}: in-session FD count {in_session} too high while creating 12 SSTables"
             );
-            engine.close().unwrap();
+            if cycle.is_multiple_of(2) {
+                engine.close().unwrap();
+            } else {
+                drop(engine);
+            }
         }
         assert_eq!(count_open_fds_under(&cycle_dir), 0);
 
-        // Reopen with 12 SSTables, sample FDs before/after compact, and close.
+        // Reopen with 12 SSTables, sample FDs before/after compact, and close/drop.
         {
             let engine = LsmEngine::open_with_options(&cycle_dir, opts.clone()).unwrap();
             let before_compact_fds = count_open_fds_under(&cycle_dir);
             max_in_session_fds = max_in_session_fds.max(before_compact_fds);
             assert!(
-                before_compact_fds < 256,
+                before_compact_fds < 64,
                 "cycle {cycle}: in-session FD count {before_compact_fds} too high before compact"
             );
 
@@ -963,21 +967,29 @@ fn t2_f12_02_fd_leak_compaction_peak() {
             let after_compact_fds = count_open_fds_under(&cycle_dir);
             max_in_session_fds = max_in_session_fds.max(after_compact_fds);
             assert!(
-                after_compact_fds < 256,
+                after_compact_fds <= before_compact_fds,
+                "cycle {cycle}: post-compact FD count {after_compact_fds} exceeded pre-compact {before_compact_fds}"
+            );
+            assert!(
+                after_compact_fds < 64,
                 "cycle {cycle}: in-session FD count {after_compact_fds} too high after compact"
             );
             assert_engine_matches_map(&engine, &oracle);
-            engine.close().unwrap();
+            if cycle.is_multiple_of(2) {
+                engine.close().unwrap();
+            } else {
+                drop(engine);
+            }
         }
         assert_eq!(
             count_open_fds_under(&cycle_dir),
             0,
-            "cycle {cycle}: leaked FD under {} after close",
+            "cycle {cycle}: leaked FD under {} after close/drop",
             cycle_dir.display()
         );
     }
 
-    assert!(max_in_session_fds < 256);
+    assert!(max_in_session_fds < 64);
     assert_eq!(count_open_fds_under(root.path()), 0);
 
     if global_fd_check_enabled() {
@@ -1158,7 +1170,7 @@ fn t2_f13_01_model_check_edge_keys_and_empty_values() {
     run_model_check("t2-f13-01", &cfg);
 }
 
-/// T2-F13-02: Model-check with 70% deletes (heavy multi-level tombstone pressure).
+/// T2-F13-02: Model-check with 52% deletes (heavy multi-level tombstone pressure while keeping live keys).
 #[test]
 fn t2_f13_02_model_check_heavy_tombstones() {
     let cfg = ModelCheckConfig {
@@ -1171,9 +1183,9 @@ fn t2_f13_02_model_check_heavy_tombstones() {
         block_size_bytes: 512,
         block_cache_bytes: 16 * 1024,
         sync_on_write: false,
-        put_weight: 14,
-        overwrite_weight: 4,
-        delete_weight: 70,
+        put_weight: 28,
+        overwrite_weight: 8,
+        delete_weight: 52,
         get_weight: 4,
         scan_weight: 3,
         flush_weight: 2,
@@ -1376,8 +1388,19 @@ fn t4_02_timeseries_append_and_range_scan() {
     // Before compaction.
     check_all_windows(&engine, &oracle);
 
-    // Compact, reopen, and rescan.
+    // Compact, verify bottommost level layout, reopen, and rescan.
     engine.compact().unwrap();
+    let st = engine.stats();
+    assert_eq!(st.level_file_counts.len(), 5);
+    assert_eq!(
+        &st.level_file_counts[..4],
+        &[0usize, 0, 0, 0][..],
+        "expected full compaction to drain upper levels 0..4: {st:?}"
+    );
+    assert!(
+        st.level_file_counts[4] >= 1,
+        "expected full compaction to place time-series SSTables in bottommost level 4: {st:?}"
+    );
     check_all_windows(&engine, &oracle);
     engine.close().unwrap();
 

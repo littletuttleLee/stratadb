@@ -838,8 +838,7 @@ fn t1_f09_04_concurrent_compact_with_rw_workers() {
 
     let after_stats = engine.stats();
     assert!(
-        after_stats.compactions_completed > init_stats.compactions_completed
-            || after_stats.level_file_counts[0] == 0,
+        after_stats.compactions_completed > init_stats.compactions_completed,
         "expected compaction progress: init={init_stats:?}, after={after_stats:?}"
     );
 
@@ -889,8 +888,17 @@ fn t1_f09_05_clean_close_joins_background_compaction() {
 
     unwrap_and_close(engine);
 
+    let mut expected = BTreeMap::new();
+    for tid in 0..4usize {
+        for i in 0..80u64 {
+            expected.insert(
+                format!("bg_{tid}_{i:03}").into_bytes(),
+                payload((tid as u64) * 1000 + i, 128),
+            );
+        }
+    }
     let reopened = open_engine(&dir, opts);
-    assert_eq!(reopened.scan_all().unwrap().len(), 320);
+    assert_engine_matches_map(&reopened, &expected);
     reopened.close().unwrap();
 }
 
@@ -904,11 +912,13 @@ fn t1_f10_01_manual_clock_lifecycle() {
     let clock = Arc::new(ManualClock::new(1000));
     let opts = engine_opts(clock.clone(), 0x1001);
 
+    let mut expected = BTreeMap::new();
     let engine = open_engine(&dir, opts.clone());
     for i in 0..25u64 {
-        engine
-            .put(format!("clk_{i:02}").into_bytes(), payload(i, 64))
-            .unwrap();
+        let k = format!("clk_{i:02}").into_bytes();
+        let v = payload(i, 64);
+        engine.put(k.clone(), v.clone()).unwrap();
+        expected.insert(k, v);
     }
     clock.set(5000);
     assert_eq!(clock.now(), 5000);
@@ -917,7 +927,7 @@ fn t1_f10_01_manual_clock_lifecycle() {
     engine.close().unwrap();
 
     let reopened = open_engine(&dir, opts);
-    assert_eq!(reopened.scan_all().unwrap().len(), 25);
+    assert_engine_matches_map(&reopened, &expected);
     reopened.close().unwrap();
 }
 
@@ -1151,6 +1161,10 @@ fn t2_f07_06_oversized_value_exceeding_block_and_cache_budget() {
     assert_eq!(
         st.cache_hits, 0,
         "oversized block (> capacity_bytes) must not be cached"
+    );
+    assert!(
+        st.cache_misses >= 2,
+        "expected both reads to miss BlockCache: {st:?}"
     );
     engine.close().unwrap();
 }

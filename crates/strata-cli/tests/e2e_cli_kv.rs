@@ -558,6 +558,12 @@ fn t2_f11_04_runtime_error_file_and_corrupt_current() {
             os("v"),
         ],
         vec![
+            os("delete"),
+            os("--data-dir"),
+            file_path.as_os_str().to_owned(),
+            os("k"),
+        ],
+        vec![
             os("scan"),
             os("--data-dir"),
             file_path.as_os_str().to_owned(),
@@ -602,6 +608,12 @@ fn t2_f11_04_runtime_error_file_and_corrupt_current() {
             db.as_os_str().to_owned(),
             os("k2"),
             os("v2"),
+        ],
+        vec![
+            os("delete"),
+            os("--data-dir"),
+            db.as_os_str().to_owned(),
+            os("k"),
         ],
         vec![
             os("scan"),
@@ -1396,6 +1408,12 @@ fn t3_16_cli_error_on_corrupt_current_and_manifest() {
             os("2"),
         ],
         vec![
+            os("delete"),
+            os("--data-dir"),
+            dir_arg(&db_cur).to_owned(),
+            os("a"),
+        ],
+        vec![
             os("scan"),
             os("--data-dir"),
             dir_arg(&db_cur).to_owned(),
@@ -1449,6 +1467,12 @@ fn t3_16_cli_error_on_corrupt_current_and_manifest() {
             dir_arg(&db_man).to_owned(),
             os("b"),
             os("2"),
+        ],
+        vec![
+            os("delete"),
+            os("--data-dir"),
+            dir_arg(&db_man).to_owned(),
+            os("a"),
         ],
         vec![
             os("scan"),
