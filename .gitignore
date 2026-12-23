@@ -1,0 +1,17 @@
+# Rust build artifacts
+/target
+
+# Studio frontend
+studio/node_modules
+studio/dist
+
+# OS metadata
+.DS_Store
+
+# Database runtime artifacts
+*.wal
+*.sst
+*.db
+
+# Environment files
+.env*

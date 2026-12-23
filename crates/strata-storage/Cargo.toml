@@ -1,0 +1,10 @@
+[package]
+name = "strata-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Storage engine layer for StrataDB (InMemory reference in Phase 0, LSM-Tree in Phase 1)"
+
+[dependencies]
+strata-common = { path = "../strata-common" }

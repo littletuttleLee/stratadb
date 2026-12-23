@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/strata-common",
+    "crates/strata-storage",
+    "crates/strata-sql",
+    "crates/strata-tx",
+    "crates/strata-raft",
+    "crates/strata-sim",
+    "crates/strata-server",
+    "crates/strata-cli",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/littletuttleLee/stratadb"

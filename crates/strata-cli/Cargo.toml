@@ -1,0 +1,11 @@
+[package]
+name = "strata-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Interactive CLI, REPL, and benchmark runner for StrataDB"
+
+[dependencies]
+strata-common = { path = "../strata-common" }
+strata-storage = { path = "../strata-storage" }

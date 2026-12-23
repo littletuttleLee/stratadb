@@ -1,0 +1,10 @@
+[package]
+name = "strata-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "PostgreSQL Wire Protocol v3 server and metrics endpoint for StrataDB (Phase 6)"
+
+[dependencies]
+strata-common = { path = "../strata-common" }

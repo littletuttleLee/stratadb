@@ -1,0 +1,10 @@
+[package]
+name = "strata-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "SQL lexer, parser, binder, optimizer, and executor for StrataDB (Phase 2-3)"
+
+[dependencies]
+strata-common = { path = "../strata-common" }
