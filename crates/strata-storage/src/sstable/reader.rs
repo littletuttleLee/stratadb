@@ -5,13 +5,16 @@ use std::sync::Arc;
 
 use strata_common::{Result, StrataError, Value};
 
-use crate::bloom::BloomFilter;
+use crate::bloom::{BloomFilter, BLOOM_HEADER_SIZE, BLOOM_MAX_BYTES};
 use crate::cache::BlockCache;
 use crate::key::{compare_internal_key, InternalKey, InternalKeyRef, KeyKind, SequenceNumber};
 use crate::sstable::block::{verify_block_trailer, Block};
 use crate::sstable::format::{
-    BlockHandle, Footer, SST_FOOTER_SIZE, SST_MIN_DATA_OR_INDEX_BLOCK_SIZE,
+    BlockHandle, Footer, SST_BLOCK_TRAILER_SIZE, SST_FOOTER_SIZE, SST_MIN_DATA_OR_INDEX_BLOCK_SIZE,
 };
+
+const MAX_FILTER_BLOCK_SIZE: u64 =
+    (BLOOM_MAX_BYTES + BLOOM_HEADER_SIZE + SST_BLOCK_TRAILER_SIZE) as u64;
 
 /// Zero-`unsafe` cross-platform positional file reader (`Send + Sync`).
 #[cfg(unix)]
@@ -91,6 +94,25 @@ fn read_block_raw(file: &FileReader, handle: BlockHandle) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; size];
     file.read_exact_at(handle.offset, &mut buf)?;
     Ok(buf)
+}
+
+fn verify_data_block_last_key(
+    block: &Block,
+    block_idx: usize,
+    expected_last_key: InternalKeyRef<'_>,
+) -> Result<()> {
+    if block.is_empty() {
+        return Err(StrataError::Corruption(format!(
+            "SSTable data block {block_idx} is empty"
+        )));
+    }
+    let (actual_last_key, _) = block.get_data_entry(block.num_entries() - 1)?;
+    if actual_last_key != expected_last_key {
+        return Err(StrataError::Corruption(format!(
+            "SSTable data block {block_idx} last key does not match index entry"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -179,9 +201,9 @@ impl SstReader {
                     handle.size
                 )));
             }
-            if handle.offset < prev_block_end {
+            if handle.offset != prev_block_end {
                 return Err(StrataError::Corruption(format!(
-                    "SSTable data block {i} overlaps previous block: {} < {prev_block_end}",
+                    "SSTable data block {i} offset {} does not match expected contiguous offset {prev_block_end}",
                     handle.offset
                 )));
             }
@@ -194,11 +216,22 @@ impl SstReader {
             prev_block_end = block_end;
             index.push(IndexEntry { last_key, handle });
         }
+        if prev_block_end != data_region_end {
+            return Err(StrataError::Corruption(format!(
+                "SSTable data blocks end at {prev_block_end}, expected data region end {data_region_end}"
+            )));
+        }
 
         // 3. Load & validate optional Bloom Filter Block (bypassing cache).
         let bloom = if footer.filter_handle.size == 0 {
             BloomFilter::empty()
         } else {
+            if footer.filter_handle.size > MAX_FILTER_BLOCK_SIZE {
+                return Err(StrataError::Corruption(format!(
+                    "SSTable filter block exceeds maximum size: {} > {MAX_FILTER_BLOCK_SIZE}",
+                    footer.filter_handle.size
+                )));
+            }
             let filter_raw = read_block_raw(&file, footer.filter_handle)?;
             let payload = verify_block_trailer(&filter_raw)?;
             BloomFilter::decode(payload)?
@@ -207,11 +240,7 @@ impl SstReader {
         // 4. Read Data Block 0 directly (bypassing cache) to reconstruct `min_key`.
         let block0_raw = read_block_raw(&file, index[0].handle)?;
         let block0 = Block::decode_verified(block0_raw)?;
-        if block0.is_empty() {
-            return Err(StrataError::Corruption(
-                "SSTable data block 0 is empty".to_string(),
-            ));
-        }
+        verify_data_block_last_key(&block0, 0, index[0].last_key.as_ref())?;
         let (first_key, _) = block0.get_data_entry(0)?;
         if compare_internal_key(
             first_key.user_key,
@@ -312,7 +341,7 @@ impl SstReader {
             return Ok(None);
         }
 
-        let block = self.load_data_block(self.index[block_idx].handle)?;
+        let block = self.load_data_block(block_idx)?;
         let entry_idx = block.find_data_entry(target)?.ok_or_else(|| {
             StrataError::Corruption(
                 "SSTable data block last key precedes index last key".to_string(),
@@ -331,15 +360,17 @@ impl SstReader {
         SstIterator::new(Arc::clone(self))
     }
 
-    fn load_data_block(&self, handle: BlockHandle) -> Result<Block> {
-        let key = (self.sst_id, handle.offset);
+    fn load_data_block(&self, block_idx: usize) -> Result<Block> {
+        let entry = &self.index[block_idx];
+        let key = (self.sst_id, entry.handle.offset);
         if let Some(cache) = &self.cache {
             if let Some(payload) = cache.get(key) {
                 return Block::from_cached_payload(payload);
             }
         }
-        let raw = read_block_raw(&self.file, handle)?;
+        let raw = read_block_raw(&self.file, entry.handle)?;
         let block = Block::decode_verified(raw)?;
+        verify_data_block_last_key(&block, block_idx, entry.last_key.as_ref())?;
         if let Some(cache) = &self.cache {
             cache.insert(key, Arc::clone(block.payload()));
         }
@@ -378,7 +409,7 @@ impl SstIterator {
             return Ok(());
         }
         if self.block_idx != 0 || self.current_block.is_none() {
-            match self.reader.load_data_block(self.reader.index[0].handle) {
+            match self.reader.load_data_block(0) {
                 Ok(block) => self.current_block = Some(block),
                 Err(e) => {
                     self.poison();
@@ -408,10 +439,7 @@ impl SstIterator {
             if let Some(existing) = self.current_block.take() {
                 existing
             } else {
-                match self
-                    .reader
-                    .load_data_block(self.reader.index[block_idx].handle)
-                {
+                match self.reader.load_data_block(block_idx) {
                     Ok(b) => b,
                     Err(e) => {
                         self.poison();
@@ -420,10 +448,7 @@ impl SstIterator {
                 }
             }
         } else {
-            match self
-                .reader
-                .load_data_block(self.reader.index[block_idx].handle)
-            {
+            match self.reader.load_data_block(block_idx) {
                 Ok(b) => b,
                 Err(e) => {
                     self.poison();
@@ -477,10 +502,7 @@ impl Iterator for SstIterator {
                     self.finished = true;
                     return None;
                 }
-                match self
-                    .reader
-                    .load_data_block(self.reader.index[self.block_idx].handle)
-                {
+                match self.reader.load_data_block(self.block_idx) {
                     Ok(block) => {
                         self.current_block = Some(block);
                         self.entry_idx = 0;
@@ -933,6 +955,335 @@ mod tests {
         std::fs::write(&path, &bf_file)?;
         assert!(matches!(
             SstReader::open(&path, 30, 0, None),
+            Err(StrataError::Corruption(_))
+        ));
+        Ok(())
+    }
+
+    fn write_raw_sstable(
+        path: &Path,
+        data_region: &[u8],
+        filter_block: Option<&[u8]>,
+        index_entries: &[(InternalKeyRef<'_>, BlockHandle)],
+    ) -> Result<()> {
+        let mut out = Vec::from(data_region);
+        let filter_handle = match filter_block {
+            Some(bytes) => {
+                let offset = out.len() as u64;
+                out.extend_from_slice(bytes);
+                BlockHandle {
+                    offset,
+                    size: bytes.len() as u64,
+                }
+            }
+            None => BlockHandle::empty(),
+        };
+        let mut idx_builder = BlockBuilder::new();
+        for &(key, handle) in index_entries {
+            idx_builder.add_index_entry(key, handle)?;
+        }
+        let idx_bytes = idx_builder.finish()?;
+        let idx_offset = out.len() as u64;
+        out.extend_from_slice(&idx_bytes);
+        out.extend_from_slice(
+            &Footer::new(
+                BlockHandle {
+                    offset: idx_offset,
+                    size: idx_bytes.len() as u64,
+                },
+                filter_handle,
+            )
+            .encode(),
+        );
+        std::fs::write(path, &out)?;
+        Ok(())
+    }
+
+    #[test]
+    fn open_rejects_data_block_gaps() -> Result<()> {
+        let dir = TempDir::new("gaps");
+        let path = dir.path().join(sst_file_name(40));
+
+        let mut d0 = BlockBuilder::new();
+        d0.add_data_entry(InternalKeyRef::new(b"a", 5, KeyKind::Put), b"v1")?;
+        let d0_bytes = d0.finish()?;
+        let mut d1 = BlockBuilder::new();
+        d1.add_data_entry(InternalKeyRef::new(b"b", 5, KeyKind::Put), b"v2")?;
+        let d1_bytes = d1.finish()?;
+
+        // 1. Leading gap (block 0 starts at offset > 0).
+        let mut leading = vec![0u8; 16];
+        leading.extend_from_slice(&d0_bytes);
+        write_raw_sstable(
+            &path,
+            &leading,
+            None,
+            &[(
+                InternalKeyRef::new(b"a", 5, KeyKind::Put),
+                BlockHandle {
+                    offset: 16,
+                    size: d0_bytes.len() as u64,
+                },
+            )],
+        )?;
+        assert!(matches!(
+            SstReader::open(&path, 40, 0, None),
+            Err(StrataError::Corruption(_))
+        ));
+
+        // 2. Inter-block gap (block 1 offset > block 0 end).
+        let mut inter = d0_bytes.clone();
+        inter.extend_from_slice(&[0u8; 64]);
+        let d1_off = inter.len() as u64;
+        inter.extend_from_slice(&d1_bytes);
+        write_raw_sstable(
+            &path,
+            &inter,
+            None,
+            &[
+                (
+                    InternalKeyRef::new(b"a", 5, KeyKind::Put),
+                    BlockHandle {
+                        offset: 0,
+                        size: d0_bytes.len() as u64,
+                    },
+                ),
+                (
+                    InternalKeyRef::new(b"b", 5, KeyKind::Put),
+                    BlockHandle {
+                        offset: d1_off,
+                        size: d1_bytes.len() as u64,
+                    },
+                ),
+            ],
+        )?;
+        assert!(matches!(
+            SstReader::open(&path, 40, 0, None),
+            Err(StrataError::Corruption(_))
+        ));
+
+        // 3. Trailing gap before Index Block (no Bloom).
+        let mut trailing = d0_bytes.clone();
+        trailing.extend_from_slice(&[0u8; 16]);
+        write_raw_sstable(
+            &path,
+            &trailing,
+            None,
+            &[(
+                InternalKeyRef::new(b"a", 5, KeyKind::Put),
+                BlockHandle {
+                    offset: 0,
+                    size: d0_bytes.len() as u64,
+                },
+            )],
+        )?;
+        assert!(matches!(
+            SstReader::open(&path, 40, 0, None),
+            Err(StrataError::Corruption(_))
+        ));
+
+        // 4. Trailing gap before Bloom Filter Block.
+        let bloom = BloomFilter::build(&[b"a"], 10);
+        let mut bloom_block = bloom.encode();
+        append_block_trailer(&mut bloom_block);
+        write_raw_sstable(
+            &path,
+            &trailing,
+            Some(&bloom_block),
+            &[(
+                InternalKeyRef::new(b"a", 5, KeyKind::Put),
+                BlockHandle {
+                    offset: 0,
+                    size: d0_bytes.len() as u64,
+                },
+            )],
+        )?;
+        assert!(matches!(
+            SstReader::open(&path, 40, 0, None),
+            Err(StrataError::Corruption(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_index_data_last_key_equality() -> Result<()> {
+        let dir = TempDir::new("last_key");
+        let path = dir.path().join(sst_file_name(50));
+
+        // Case 1: index[0].last_key ("z", 5) > Data0.last_key ("a", 5), both without and with Bloom.
+        let mut d_a = BlockBuilder::new();
+        d_a.add_data_entry(InternalKeyRef::new(b"a", 5, KeyKind::Put), b"va")?;
+        let d_a_bytes = d_a.finish()?;
+        let bloom = BloomFilter::build(&[b"a"], 10);
+        let mut bloom_block = bloom.encode();
+        append_block_trailer(&mut bloom_block);
+        for filter in [None, Some(bloom_block.as_slice())] {
+            write_raw_sstable(
+                &path,
+                &d_a_bytes,
+                filter,
+                &[(
+                    InternalKeyRef::new(b"z", 5, KeyKind::Put),
+                    BlockHandle {
+                        offset: 0,
+                        size: d_a_bytes.len() as u64,
+                    },
+                )],
+            )?;
+            assert!(matches!(
+                SstReader::open(&path, 50, 0, None),
+                Err(StrataError::Corruption(_))
+            ));
+        }
+
+        // Case 2: index[0].last_key ("a", 5) < Data0.last_key ("b", 5).
+        let mut d_ab = BlockBuilder::new();
+        d_ab.add_data_entry(InternalKeyRef::new(b"a", 5, KeyKind::Put), b"va")?;
+        d_ab.add_data_entry(InternalKeyRef::new(b"b", 5, KeyKind::Put), b"vb")?;
+        let d_ab_bytes = d_ab.finish()?;
+        write_raw_sstable(
+            &path,
+            &d_ab_bytes,
+            None,
+            &[(
+                InternalKeyRef::new(b"a", 5, KeyKind::Put),
+                BlockHandle {
+                    offset: 0,
+                    size: d_ab_bytes.len() as u64,
+                },
+            )],
+        )?;
+        assert!(matches!(
+            SstReader::open(&path, 50, 0, None),
+            Err(StrataError::Corruption(_))
+        ));
+
+        // Case 3: Seq-DESC trap — Data0 has [("a", 10, Put), ("a", 5, Put)], index claims ("a", 10, Put).
+        let mut d_seq = BlockBuilder::new();
+        d_seq.add_data_entry(InternalKeyRef::new(b"a", 10, KeyKind::Put), b"v10")?;
+        d_seq.add_data_entry(InternalKeyRef::new(b"a", 5, KeyKind::Put), b"v5")?;
+        let d_seq_bytes = d_seq.finish()?;
+        write_raw_sstable(
+            &path,
+            &d_seq_bytes,
+            None,
+            &[(
+                InternalKeyRef::new(b"a", 10, KeyKind::Put),
+                BlockHandle {
+                    offset: 0,
+                    size: d_seq_bytes.len() as u64,
+                },
+            )],
+        )?;
+        assert!(matches!(
+            SstReader::open(&path, 50, 0, None),
+            Err(StrataError::Corruption(_))
+        ));
+
+        // Case 4: Multi-block mismatch where Data1's last key differs from index[1].last_key.
+        // open() validates block0 and succeeds lazily; loading block1 must fail and skip cache insert.
+        let mut d_cd = BlockBuilder::new();
+        d_cd.add_data_entry(InternalKeyRef::new(b"c", 5, KeyKind::Put), b"vc")?;
+        d_cd.add_data_entry(InternalKeyRef::new(b"d", 5, KeyKind::Put), b"vd")?;
+        let d_cd_bytes = d_cd.finish()?;
+        let mut mb_data = d_a_bytes.clone();
+        let d1_off = mb_data.len() as u64;
+        mb_data.extend_from_slice(&d_cd_bytes);
+        write_raw_sstable(
+            &path,
+            &mb_data,
+            None,
+            &[
+                (
+                    InternalKeyRef::new(b"a", 5, KeyKind::Put),
+                    BlockHandle {
+                        offset: 0,
+                        size: d_a_bytes.len() as u64,
+                    },
+                ),
+                (
+                    InternalKeyRef::new(b"c", 5, KeyKind::Put),
+                    BlockHandle {
+                        offset: d1_off,
+                        size: d_cd_bytes.len() as u64,
+                    },
+                ),
+            ],
+        )?;
+        let cache = Arc::new(BlockCache::new(4096));
+        let reader = Arc::new(SstReader::open(&path, 50, 0, Some(Arc::clone(&cache)))?);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(reader.get(b"a", 5)?, Some((KeyKind::Put, b"va".to_vec())));
+        assert_eq!(cache.len(), 1);
+        assert!(matches!(
+            reader.get(b"c", 5),
+            Err(StrataError::Corruption(_))
+        ));
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get((50, d1_off)).is_none());
+
+        let mut iter = reader.iter();
+        assert_eq!(
+            iter.next().transpose()?,
+            Some((InternalKey::put(b"a".to_vec(), 5), b"va".to_vec()))
+        );
+        assert!(matches!(iter.next(), Some(Err(StrataError::Corruption(_)))));
+        assert!(iter.next().is_none());
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get((50, d1_off)).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn open_rejects_oversized_bloom_filter_before_allocating() -> Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = TempDir::new("huge_bloom");
+        let path = dir.path().join(sst_file_name(60));
+
+        let mut d0 = BlockBuilder::new();
+        d0.add_data_entry(InternalKeyRef::new(b"a", 1, KeyKind::Put), b"v")?;
+        let d0_bytes = d0.finish()?;
+        let filter_off = d0_bytes.len() as u64;
+        let filter_size = MAX_FILTER_BLOCK_SIZE + 1;
+        let idx_off = filter_off + filter_size;
+
+        let mut idx = BlockBuilder::new();
+        idx.add_index_entry(
+            InternalKeyRef::new(b"a", 1, KeyKind::Put),
+            BlockHandle {
+                offset: 0,
+                size: d0_bytes.len() as u64,
+            },
+        )?;
+        let idx_bytes = idx.finish()?;
+        let footer = Footer::new(
+            BlockHandle {
+                offset: idx_off,
+                size: idx_bytes.len() as u64,
+            },
+            BlockHandle {
+                offset: filter_off,
+                size: filter_size,
+            },
+        )
+        .encode();
+
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&path)?;
+        file.write_all(&d0_bytes)?;
+        // Sparse seek past the oversized filter block so the test uses minimal disk.
+        file.seek(SeekFrom::Start(idx_off))?;
+        file.write_all(&idx_bytes)?;
+        file.write_all(&footer)?;
+        file.flush()?;
+        drop(file);
+
+        assert!(matches!(
+            SstReader::open(&path, 60, 0, None),
             Err(StrataError::Corruption(_))
         ));
         Ok(())

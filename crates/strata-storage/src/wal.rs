@@ -286,6 +286,7 @@ pub struct WalReader {
     reader: BufReader<File>,
     file_len: u64,
     offset: u64,
+    finished: bool,
 }
 
 impl WalReader {
@@ -297,6 +298,7 @@ impl WalReader {
             reader: BufReader::new(file),
             file_len,
             offset: 0,
+            finished: false,
         })
     }
 
@@ -315,7 +317,20 @@ impl WalReader {
     /// - Returns `Ok(None)` on clean EOF OR torn EOF tail (`offset < file_len`).
     /// - Returns `Err(StrataError::Corruption)` on bad `payload_len`, CRC mismatch
     ///   (even at EOF), invalid `kind`, `Delete` with non-zero value, or trailing payload bytes.
+    /// - Fused: once any `Ok(None)` or `Err(_)` is returned, all subsequent calls
+    ///   return `Ok(None)` without reading from the underlying stream.
     pub fn next_record(&mut self) -> Result<Option<WalRecord>> {
+        if self.finished {
+            return Ok(None);
+        }
+        let result = self.read_next_record_inner();
+        if !matches!(result, Ok(Some(_))) {
+            self.finished = true;
+        }
+        result
+    }
+
+    fn read_next_record_inner(&mut self) -> Result<Option<WalRecord>> {
         let remaining = self.file_len.saturating_sub(self.offset);
         if remaining == 0 {
             return Ok(None);
@@ -456,11 +471,12 @@ impl WalWriter {
     /// if `self.sync_on_write` is `true`.
     pub fn append(&mut self, record: &WalRecord) -> Result<()> {
         let frame = record.encode_frame()?;
-        self.file.write_all(&frame)?;
-        self.file_size = self
+        let new_size = self
             .file_size
             .checked_add(frame.len() as u64)
             .ok_or_else(|| StrataError::Internal("WAL file size overflow".to_string()))?;
+        self.file.write_all(&frame)?;
+        self.file_size = new_size;
         if self.sync_on_write {
             self.file.sync_all()?;
         }
@@ -811,6 +827,97 @@ mod tests {
             WalRecord::decode_payload(&huge_key_payload),
             Err(StrataError::Corruption(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn wal_reader_fuses_after_torn_tails_and_errors() -> Result<()> {
+        let dir = TempDir::new("fused_reader");
+        let path = dir.path().join(wal_file_name(5));
+
+        let r1 = WalRecord::put(1, b"alpha".to_vec(), b"one".to_vec());
+        let r2 = WalRecord::put(2, b"beta".to_vec(), b"two-bytes".to_vec());
+        let f1 = r1.encode_frame()?;
+        let f2 = r2.encode_frame()?;
+        let valid_end = f1.len() as u64;
+
+        // (a) Torn mid-payload tail (consumes 8 header bytes before returning Ok(None)).
+        let mut mid_payload = f1.clone();
+        mid_payload.extend_from_slice(&f2[..WAL_HEADER_SIZE + 5]);
+        std::fs::write(&path, &mid_payload)?;
+        let mut reader = WalReader::open(&path)?;
+        assert_eq!(reader.next_record()?, Some(r1.clone()));
+        assert_eq!(reader.offset(), valid_end);
+        assert_eq!(reader.next_record()?, None);
+        assert_eq!(reader.next_record()?, None);
+        assert_eq!(reader.next_record()?, None);
+        assert_eq!(reader.offset(), valid_end);
+
+        // (b) Incomplete header tail (0 < remaining < WAL_HEADER_SIZE).
+        let mut short_header = f1.clone();
+        short_header.extend_from_slice(&f2[..WAL_HEADER_SIZE - 1]);
+        std::fs::write(&path, &short_header)?;
+        let mut reader = WalReader::open(&path)?;
+        assert_eq!(reader.next_record()?, Some(r1.clone()));
+        assert_eq!(reader.next_record()?, None);
+        assert_eq!(reader.next_record()?, None);
+        assert_eq!(reader.offset(), valid_end);
+
+        // (c) CRC mismatch: yields Err(Corruption) once, then stays fused at Ok(None).
+        let mut bad_crc = f1.clone();
+        let mut f2_corrupt = f2.clone();
+        f2_corrupt[4] ^= 0x01;
+        bad_crc.extend_from_slice(&f2_corrupt);
+        std::fs::write(&path, &bad_crc)?;
+        let mut reader = WalReader::open(&path)?;
+        assert_eq!(reader.next_record()?, Some(r1.clone()));
+        assert!(matches!(
+            reader.next_record(),
+            Err(StrataError::Corruption(_))
+        ));
+        assert_eq!(reader.next_record()?, None);
+        assert_eq!(reader.next_record()?, None);
+        assert_eq!(reader.offset(), valid_end);
+
+        // (d) Out-of-bounds payload_len: yields Err(Corruption) once, then stays fused at Ok(None).
+        let mut bad_len = f1.clone();
+        bad_len.extend_from_slice(&0u32.to_le_bytes());
+        bad_len.extend_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&path, &bad_len)?;
+        let mut reader = WalReader::open(&path)?;
+        assert_eq!(reader.next_record()?, Some(r1.clone()));
+        assert!(matches!(
+            reader.next_record(),
+            Err(StrataError::Corruption(_))
+        ));
+        assert_eq!(reader.next_record()?, None);
+        assert_eq!(reader.next_record()?, None);
+        assert_eq!(reader.offset(), valid_end);
+
+        // (e) Valid CRC with decode_payload failure: yields Err(Corruption) once, then fused.
+        let mut bad_kind_payload = vec![9u8];
+        bad_kind_payload.extend_from_slice(&3u64.to_le_bytes());
+        bad_kind_payload.extend_from_slice(&0u32.to_le_bytes());
+        bad_kind_payload.extend_from_slice(&0u32.to_le_bytes());
+        let mut bad_decode = f1.clone();
+        bad_decode.extend_from_slice(&build_raw_frame(&bad_kind_payload));
+        std::fs::write(&path, &bad_decode)?;
+        let mut reader = WalReader::open(&path)?;
+        assert_eq!(reader.next_record()?, Some(r1.clone()));
+        assert!(matches!(
+            reader.next_record(),
+            Err(StrataError::Corruption(_))
+        ));
+        assert_eq!(reader.next_record()?, None);
+        assert_eq!(reader.next_record()?, None);
+        assert_eq!(reader.offset(), valid_end);
+
+        // (f) Clean EOF stays fused.
+        std::fs::write(&path, &f1)?;
+        let mut reader = WalReader::open(&path)?;
+        assert_eq!(reader.next_record()?, Some(r1));
+        assert_eq!(reader.next_record()?, None);
+        assert_eq!(reader.next_record()?, None);
         Ok(())
     }
 }
