@@ -1,0 +1,1735 @@
+use std::collections::{HashSet, VecDeque};
+use std::fs;
+use std::io::ErrorKind;
+use std::ops::Bound;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::thread::{self, JoinHandle};
+
+use strata_common::{Key, KvPair, Result, StorageEngine, StrataError, Value};
+
+use crate::cache::BlockCache;
+use crate::checksum::splitmix64_next;
+use crate::compaction::{
+    execute_compaction, pick_compaction, pick_full_compaction_step,
+    plan_full_compaction_bottom_pass, CompactionTask,
+};
+use crate::key::{KeyKind, SequenceNumber, MAX_USER_KEY_LEN};
+use crate::manifest::{
+    cleanup_orphans, parse_manifest_id, parse_sst_id, parse_wal_id, Manifest, VersionEdit,
+    VersionState,
+};
+use crate::memtable::MemTable;
+use crate::merge_iter::{from_memtable, from_sst, MergeSource, MergingIterator};
+use crate::options::{LsmOptions, LsmStats};
+use crate::sstable::{sst_file_name, SstBuilder, SstMeta, SstReader};
+use crate::wal::{
+    sync_dir, wal_file_name, wal_replay, ReplayFilter, WalRecord, WalWriter, MAX_VALUE_LEN,
+};
+
+struct ManagedMemTable {
+    mem: Arc<MemTable>,
+    min_wal_id: u64,
+}
+
+impl Clone for ManagedMemTable {
+    fn clone(&self) -> Self {
+        Self {
+            mem: Arc::clone(&self.mem),
+            min_wal_id: self.min_wal_id,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct LevelFile {
+    meta: SstMeta,
+    reader: Arc<SstReader>,
+}
+
+struct WriteState {
+    wal_writer: Option<WalWriter>,
+    wal_broken: bool,
+}
+
+struct DbState {
+    active_memtable: ManagedMemTable,
+    /// Ordered newest-first (`push_front` on freeze, flush from back).
+    immutables: VecDeque<ManagedMemTable>,
+    /// L0 sorted `(max_seq DESC, file_id DESC)`; L1+ sorted `(min_user_key ASC, file_id ASC)`.
+    levels: Vec<Vec<LevelFile>>,
+    next_seq: SequenceNumber,
+    next_file_id: u64,
+    manifest_id: u64,
+    manifest_next_seq: SequenceNumber,
+    manifest_min_wal_id: u64,
+    rng_state: u64,
+    flushes_completed: u64,
+    compactions_completed: u64,
+}
+
+impl DbState {
+    fn to_version_state(&self, max_levels: usize) -> Result<VersionState> {
+        let mut vs = VersionState::new(max_levels)?;
+        vs.next_file_id = self.next_file_id;
+        vs.next_seq = self.manifest_next_seq;
+        vs.min_wal_id = self.manifest_min_wal_id;
+        for (level_idx, files) in self.levels.iter().enumerate() {
+            for f in files {
+                vs.apply_edit(VersionEdit::AddFile {
+                    level: level_idx as u32,
+                    meta: f.meta.clone(),
+                })?;
+            }
+        }
+        Ok(vs)
+    }
+
+    fn level_bytes(&self, level: usize) -> u64 {
+        self.levels[level]
+            .iter()
+            .fold(0u64, |acc, f| acc.saturating_add(f.meta.file_size))
+    }
+}
+
+struct SuperVersion {
+    active: Arc<MemTable>,
+    immutables: Vec<Arc<MemTable>>,
+    levels: Vec<Vec<LevelFile>>,
+    read_seq: Option<SequenceNumber>,
+}
+
+struct BgControl {
+    stop: bool,
+    pending_flush: bool,
+    pending_compaction: bool,
+    /// Mirrored strictly while holding `state.write()` (lock level 3 -> 4).
+    immutable_count: usize,
+}
+
+/// Internal shared state referenced by both `LsmEngine` and the background thread.
+///
+/// Strict acyclic lock hierarchy (ADR 0002 §1.8):
+/// - Level 0: `LsmEngine::bg_handle`
+/// - Level 1: `write_lock` (NO disk I/O under `state`)
+/// - Level 2: `compaction_lock` (never nested with `write_lock`)
+/// - Level 3: `state` (in-memory metadata & Arcs only; ZERO disk I/O)
+/// - Level 4 (leaves): `bg_mutex`, `bg_error`, `BlockCache::inner`, `SkipList::inner`
+struct LsmEngineInner {
+    dir: PathBuf,
+    options: LsmOptions,
+    cache: Arc<BlockCache>,
+    write_lock: Mutex<WriteState>,
+    compaction_lock: Mutex<()>,
+    state: RwLock<DbState>,
+    bg_mutex: Mutex<BgControl>,
+    bg_cond: Condvar,
+    stall_cond: Condvar,
+    bg_error: Mutex<Option<String>>,
+    bg_failed: AtomicBool,
+    closed: AtomicBool,
+}
+
+/// Durable, crash-recoverable, pure-`std` Leveled LSM-Tree storage engine.
+pub struct LsmEngine {
+    inner: Arc<LsmEngineInner>,
+    bg_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl LsmEngine {
+    /// Opens (or creates) an [`LsmEngine`] at `dir` with default [`LsmOptions`].
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_options(dir, LsmOptions::default())
+    }
+
+    /// Opens (or creates) an [`LsmEngine`] at `dir` using custom `options`.
+    pub fn open_with_options(dir: impl AsRef<Path>, options: LsmOptions) -> Result<Self> {
+        options.validate()?;
+        let dir = dir.as_ref().to_path_buf();
+
+        let dir_existed = dir.exists();
+        fs::create_dir_all(&dir)?;
+        if !dir_existed {
+            sync_dir(&dir)?;
+        }
+
+        // Scan directory for existing WALs and maximum seen file IDs across all DB files.
+        let mut max_seen_id: Option<u64> = None;
+        let mut wal_ids: Vec<u64> = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let os_name = entry.file_name();
+            let Some(name) = os_name.to_str() else {
+                continue;
+            };
+            if name.ends_with(".tmp") {
+                continue;
+            }
+            if let Some(id) = parse_manifest_id(name) {
+                max_seen_id = Some(max_seen_id.map_or(id, |m| m.max(id)));
+            } else if let Some(id) = parse_sst_id(name) {
+                max_seen_id = Some(max_seen_id.map_or(id, |m| m.max(id)));
+            } else if let Some(id) = parse_wal_id(name) {
+                max_seen_id = Some(max_seen_id.map_or(id, |m| m.max(id)));
+                wal_ids.push(id);
+            }
+        }
+        wal_ids.sort_unstable();
+
+        // Load Manifest (rejects missing CURRENT if any live DB file exists).
+        let cache = Arc::new(BlockCache::new(options.block_cache_bytes));
+        let (mut version_state, manifest_id) = match Manifest::load(&dir, options.max_levels)? {
+            Some((vs, id)) => (vs, id),
+            None => {
+                // Brand-new empty database: commit initial Manifest + CURRENT BEFORE creating first WAL.
+                let mut initial = VersionState::new(options.max_levels)?;
+                initial.next_file_id = 1;
+                initial.next_seq = 0;
+                initial.min_wal_id = 0;
+                let id = Manifest::commit_snapshot(&dir, &mut initial, None)?;
+                (initial, id)
+            }
+        };
+
+        // Ensure next_file_id is strictly greater than every existing DB file ID.
+        if let Some(max_id) = max_seen_id {
+            let min_next = max_id
+                .checked_add(1)
+                .ok_or_else(|| StrataError::Internal("file ID space exhausted".to_string()))?;
+            version_state.next_file_id = version_state.next_file_id.max(min_next);
+        }
+
+        // Open and strictly verify all live SSTable readers against Manifest metadata.
+        let mut levels: Vec<Vec<LevelFile>> = vec![Vec::new(); options.max_levels];
+        for (level_idx, metas) in version_state.levels.iter().enumerate() {
+            let mut level_files = Vec::with_capacity(metas.len());
+            for meta in metas {
+                let path = dir.join(sst_file_name(meta.file_id));
+                let reader = Arc::new(SstReader::open(
+                    &path,
+                    meta.file_id,
+                    level_idx as u32,
+                    Some(Arc::clone(&cache)),
+                )?);
+                if reader.file_size() != meta.file_size {
+                    return Err(StrataError::Corruption(format!(
+                        "SSTable {} file_size mismatch: disk {}, manifest {}",
+                        meta.file_id,
+                        reader.file_size(),
+                        meta.file_size
+                    )));
+                }
+                if reader.min_key() != meta.min_user_key.as_slice() {
+                    return Err(StrataError::Corruption(format!(
+                        "SSTable {} min_user_key mismatch against manifest",
+                        meta.file_id
+                    )));
+                }
+                if reader.max_key() != meta.max_user_key.as_slice() {
+                    return Err(StrataError::Corruption(format!(
+                        "SSTable {} max_user_key mismatch against manifest",
+                        meta.file_id
+                    )));
+                }
+                level_files.push(LevelFile {
+                    meta: meta.clone(),
+                    reader,
+                });
+            }
+            if level_idx == 0 {
+                sort_l0_files(&mut level_files);
+            } else {
+                sort_non_l0_files(&mut level_files);
+            }
+            levels[level_idx] = level_files;
+        }
+
+        // Replay all WAL segments with wal_id >= manifest_min_wal_id in ascending order.
+        let manifest_next_seq = version_state.next_seq;
+        let manifest_min_wal_id = version_state.min_wal_id;
+        let mut next_seq = manifest_next_seq;
+        let mut replayed_records: Vec<WalRecord> = Vec::new();
+        let mut min_replayed_wal_id: Option<u64> = None;
+
+        for wal_id in wal_ids {
+            if wal_id < manifest_min_wal_id {
+                continue;
+            }
+            let path = dir.join(wal_file_name(wal_id));
+            let replay = wal_replay(&path, ReplayFilter::FromInclusive(manifest_next_seq), true)?;
+            next_seq = replay.checked_next_seq(next_seq)?;
+            if !replay.records.is_empty() {
+                if min_replayed_wal_id.is_none() {
+                    min_replayed_wal_id = Some(wal_id);
+                }
+                replayed_records.extend(replay.records);
+            }
+        }
+
+        // Create a fresh active WAL segment before cleanup so it is strictly newer than replayed WALs.
+        let mut next_file_id = version_state.next_file_id;
+        let new_wal_id = next_file_id;
+        next_file_id = new_wal_id
+            .checked_add(1)
+            .ok_or_else(|| StrataError::Internal("file ID space exhausted".to_string()))?;
+        let new_wal_path = dir.join(wal_file_name(new_wal_id));
+        let wal_writer = WalWriter::create(&new_wal_path, new_wal_id, options.sync_on_write)?;
+
+        // Build active MemTable seeded deterministically via SplitMix64.
+        let mut rng_state = options.rng_seed;
+        let initial_seed = splitmix64_next(&mut rng_state);
+        let active_mem = Arc::new(MemTable::new(new_wal_id, initial_seed));
+        for rec in replayed_records {
+            match rec.kind {
+                KeyKind::Put => active_mem.put(rec.key, rec.value, rec.seq),
+                KeyKind::Delete => active_mem.delete(rec.key, rec.seq),
+            }
+        }
+        let active_min_wal_id = min_replayed_wal_id.unwrap_or(new_wal_id);
+
+        // Orphan cleanup runs strictly after Manifest load, WAL replay, and new WAL creation succeed.
+        cleanup_orphans(&dir, &version_state, manifest_id)?;
+
+        let inner = Arc::new(LsmEngineInner {
+            dir,
+            options: options.clone(),
+            cache,
+            write_lock: Mutex::new(WriteState {
+                wal_writer: Some(wal_writer),
+                wal_broken: false,
+            }),
+            compaction_lock: Mutex::new(()),
+            state: RwLock::new(DbState {
+                active_memtable: ManagedMemTable {
+                    mem: active_mem,
+                    min_wal_id: active_min_wal_id,
+                },
+                immutables: VecDeque::new(),
+                levels,
+                next_seq,
+                next_file_id,
+                manifest_id,
+                manifest_next_seq,
+                manifest_min_wal_id,
+                rng_state,
+                flushes_completed: 0,
+                compactions_completed: 0,
+            }),
+            bg_mutex: Mutex::new(BgControl {
+                stop: false,
+                pending_flush: false,
+                pending_compaction: false,
+                immutable_count: 0,
+            }),
+            bg_cond: Condvar::new(),
+            stall_cond: Condvar::new(),
+            bg_error: Mutex::new(None),
+            bg_failed: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        });
+
+        let bg_handle = if options.enable_background_compaction {
+            let bg_inner = Arc::clone(&inner);
+            let handle = thread::Builder::new()
+                .name("strata-compaction".to_string())
+                .spawn(move || bg_loop(bg_inner))
+                .map_err(|e| {
+                    StrataError::Internal(format!("failed to spawn compaction thread: {e}"))
+                })?;
+            Some(handle)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            inner,
+            bg_handle: Mutex::new(bg_handle),
+        })
+    }
+
+    /// Triggers a full manual leveled compaction down to the bottommost level,
+    /// including a final bottommost pass that garbage-collects all tombstones.
+    pub fn compact(&self) -> Result<()> {
+        self.inner.check_usable()?;
+        self.flush()?;
+
+        let _compact_guard = self.inner.lock_compaction()?;
+        self.inner.check_usable()?;
+        self.inner.flush_immutables_locked()?;
+
+        // Drain all levels 0..bottom (including consolidating L0 even below trigger).
+        loop {
+            if self.inner.closed.load(Ordering::Acquire) {
+                return Err(StrataError::Internal("engine is closed".to_string()));
+            }
+            let task = {
+                let st = self.inner.lock_state_read()?;
+                let vs = st.to_version_state(self.inner.options.max_levels)?;
+                pick_full_compaction_step(&vs, &self.inner.options)
+            };
+            let Some(task) = task else {
+                break;
+            };
+            self.inner.run_compaction_task_locked(&task)?;
+        }
+
+        // Final bottommost self-compaction pass drops every remaining tombstone.
+        let bottom_task = {
+            let st = self.inner.lock_state_read()?;
+            let vs = st.to_version_state(self.inner.options.max_levels)?;
+            plan_full_compaction_bottom_pass(&vs, &self.inner.options)
+        };
+        if let Some(task) = bottom_task {
+            self.inner.run_compaction_task_locked(&task)?;
+        }
+        Ok(())
+    }
+
+    /// Scans all live key-value pairs in ascending `user_key` order.
+    pub fn scan_all(&self) -> Result<Vec<KvPair>> {
+        self.scan_bounds(Bound::Unbounded, Bound::Unbounded)
+    }
+
+    /// Scans all live key-value pairs matching arbitrary `start`/`end` key bounds.
+    pub fn scan_bounds(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Vec<KvPair>> {
+        if bounds_are_empty(start, end) {
+            return Ok(Vec::new());
+        }
+        let sv = self.inner.capture_super_version()?;
+        let Some(read_seq) = sv.read_seq else {
+            return Ok(Vec::new());
+        };
+
+        let mut sources: Vec<MergeSource> = Vec::new();
+        sources.push(from_memtable(&sv.active));
+        for imm in &sv.immutables {
+            sources.push(from_memtable(imm));
+        }
+        for level in &sv.levels {
+            for f in level {
+                if sst_overlaps_bounds(&f.meta, start, end) {
+                    sources.push(from_sst(Arc::clone(&f.reader)));
+                }
+            }
+        }
+
+        MergingIterator::from_sources(sources)
+            .into_live_bounded(read_seq, start, end)
+            .collect()
+    }
+
+    /// Returns a point-in-time snapshot of engine statistics without panicking on poisoned locks.
+    pub fn stats(&self) -> LsmStats {
+        let st = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+        let level_file_counts = st.levels.iter().map(Vec::len).collect();
+        let level_bytes = (0..st.levels.len()).map(|i| st.level_bytes(i)).collect();
+        LsmStats {
+            active_memtable_bytes: st.active_memtable.mem.approx_bytes(),
+            immutable_memtables: st.immutables.len(),
+            next_seq: st.next_seq,
+            cache_hits: self.inner.cache.hits(),
+            cache_misses: self.inner.cache.misses(),
+            cache_bytes_used: self.inner.cache.bytes_used(),
+            level_file_counts,
+            level_bytes,
+            compactions_completed: st.compactions_completed,
+            flushes_completed: st.flushes_completed,
+        }
+    }
+
+    /// Gracefully stops the background thread, syncs and closes the WAL, and releases resources.
+    pub fn close(self) -> Result<()> {
+        self.shutdown()
+    }
+
+    /// Idempotent shutdown shared by [`Self::close`] and [`Drop`].
+    fn shutdown(&self) -> Result<()> {
+        self.inner.closed.store(true, Ordering::Release);
+
+        // Level 0 -> Level 4 signal & join background thread.
+        let handle = {
+            let mut guard = self
+                .bg_handle
+                .lock()
+                .map_err(|_| StrataError::Internal("bg_handle lock poisoned".to_string()))?;
+            if let Ok(mut bg) = self.inner.bg_mutex.lock() {
+                bg.stop = true;
+                self.inner.bg_cond.notify_all();
+                self.inner.stall_cond.notify_all();
+            }
+            guard.take()
+        };
+
+        let mut first_err: Option<StrataError> = None;
+        if let Some(h) = handle {
+            if h.join().is_err() {
+                first_err = Some(StrataError::Internal(
+                    "background compaction thread panicked".to_string(),
+                ));
+            }
+        }
+
+        // Level 1: sync and drop active WAL writer.
+        match self.inner.write_lock.lock() {
+            Ok(mut ws) => {
+                if let Some(mut wal) = ws.wal_writer.take() {
+                    if let Err(e) = wal.sync() {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                if first_err.is_none() {
+                    first_err = Some(StrataError::Internal("write_lock poisoned".to_string()));
+                }
+            }
+        }
+
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+impl StorageEngine for LsmEngine {
+    fn get(&self, key: &[u8]) -> Result<Option<Value>> {
+        let sv = self.inner.capture_super_version()?;
+        let Some(read_seq) = sv.read_seq else {
+            return Ok(None);
+        };
+
+        if let Some((kind, val)) = sv.active.get_at(key, read_seq) {
+            return Ok(match kind {
+                KeyKind::Put => Some(val),
+                KeyKind::Delete => None,
+            });
+        }
+
+        for imm in &sv.immutables {
+            if let Some((kind, val)) = imm.get_at(key, read_seq) {
+                return Ok(match kind {
+                    KeyKind::Put => Some(val),
+                    KeyKind::Delete => None,
+                });
+            }
+        }
+
+        if let Some(l0) = sv.levels.first() {
+            for f in l0 {
+                if key < f.meta.min_user_key.as_slice() || key > f.meta.max_user_key.as_slice() {
+                    continue;
+                }
+                if let Some((kind, val)) = f.reader.get(key, read_seq)? {
+                    return Ok(match kind {
+                        KeyKind::Put => Some(val),
+                        KeyKind::Delete => None,
+                    });
+                }
+            }
+        }
+
+        for level in sv.levels.iter().skip(1) {
+            let idx = level.partition_point(|f| f.meta.max_user_key.as_slice() < key);
+            if let Some(f) = level.get(idx) {
+                if f.meta.min_user_key.as_slice() <= key {
+                    if let Some((kind, val)) = f.reader.get(key, read_seq)? {
+                        return Ok(match kind {
+                            KeyKind::Put => Some(val),
+                            KeyKind::Delete => None,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn put(&self, key: Key, value: Value) -> Result<()> {
+        self.inner.write_mutation(KeyKind::Put, key, value)
+    }
+
+    fn delete(&self, key: &[u8]) -> Result<()> {
+        self.inner
+            .write_mutation(KeyKind::Delete, key.to_vec(), Vec::new())
+    }
+
+    fn scan(&self, start: &[u8], end: &[u8]) -> Result<Vec<KvPair>> {
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        self.scan_bounds(Bound::Included(start), Bound::Excluded(end))
+    }
+
+    fn flush(&self) -> Result<()> {
+        self.inner.check_usable()?;
+        {
+            let mut ws = self.inner.lock_write()?;
+            self.inner.check_usable()?;
+            if ws.wal_broken {
+                return Err(StrataError::Io(
+                    "WAL is broken after previous write failure".to_string(),
+                ));
+            }
+            if let Some(wal) = ws.wal_writer.as_mut() {
+                wal.sync()?;
+            }
+            let active_empty = {
+                let st = self.inner.lock_state_read()?;
+                st.active_memtable.mem.is_empty()
+            };
+            if !active_empty {
+                self.inner.rotate_wal_and_freeze_locked(&mut ws, None)?;
+            }
+        }
+        let _compact_guard = self.inner.lock_compaction()?;
+        self.inner.flush_immutables_locked()?;
+        Ok(())
+    }
+}
+
+impl Drop for LsmEngine {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+impl LsmEngineInner {
+    fn lock_write(&self) -> Result<MutexGuard<'_, WriteState>> {
+        self.write_lock
+            .lock()
+            .map_err(|_| StrataError::Internal("write_lock poisoned".to_string()))
+    }
+
+    fn lock_compaction(&self) -> Result<MutexGuard<'_, ()>> {
+        self.compaction_lock
+            .lock()
+            .map_err(|_| StrataError::Internal("compaction_lock poisoned".to_string()))
+    }
+
+    fn lock_state_read(&self) -> Result<RwLockReadGuard<'_, DbState>> {
+        self.state
+            .read()
+            .map_err(|_| StrataError::Internal("state read lock poisoned".to_string()))
+    }
+
+    fn lock_state_write(&self) -> Result<RwLockWriteGuard<'_, DbState>> {
+        self.state
+            .write()
+            .map_err(|_| StrataError::Internal("state write lock poisoned".to_string()))
+    }
+
+    fn lock_bg(&self) -> Result<MutexGuard<'_, BgControl>> {
+        self.bg_mutex
+            .lock()
+            .map_err(|_| StrataError::Internal("bg_mutex lock poisoned".to_string()))
+    }
+
+    fn check_usable(&self) -> Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(StrataError::Internal("engine is closed".to_string()));
+        }
+        if self.bg_failed.load(Ordering::Acquire) {
+            let msg = self
+                .bg_error
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "unknown background compaction error".to_string());
+            return Err(StrataError::Io(format!(
+                "background compaction failed: {msg}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn capture_super_version(&self) -> Result<SuperVersion> {
+        let st = self.lock_state_read()?;
+        let read_seq = st.next_seq.checked_sub(1);
+        let active = Arc::clone(&st.active_memtable.mem);
+        let immutables = st.immutables.iter().map(|m| Arc::clone(&m.mem)).collect();
+        let levels = st.levels.clone();
+        Ok(SuperVersion {
+            active,
+            immutables,
+            levels,
+            read_seq,
+        })
+    }
+
+    fn allocate_file_id(&self) -> Result<u64> {
+        let mut st = self.lock_state_write()?;
+        let id = st.next_file_id;
+        st.next_file_id = id
+            .checked_add(1)
+            .ok_or_else(|| StrataError::Internal("file ID space exhausted".to_string()))?;
+        Ok(id)
+    }
+
+    fn write_mutation(&self, kind: KeyKind, key: Key, value: Value) -> Result<()> {
+        if key.len() > MAX_USER_KEY_LEN {
+            return Err(StrataError::Internal(format!(
+                "key exceeds MAX_USER_KEY_LEN: {} > {MAX_USER_KEY_LEN}",
+                key.len()
+            )));
+        }
+        if value.len() > MAX_VALUE_LEN {
+            return Err(StrataError::Internal(format!(
+                "value exceeds MAX_VALUE_LEN: {} > {MAX_VALUE_LEN}",
+                value.len()
+            )));
+        }
+
+        loop {
+            self.check_usable()?;
+            let mut ws = self.lock_write()?;
+            self.check_usable()?;
+            if ws.wal_broken {
+                return Err(StrataError::Io(
+                    "WAL is broken after previous write failure".to_string(),
+                ));
+            }
+
+            let imm_count = self.lock_state_read()?.immutables.len();
+            if imm_count >= self.options.max_immutable_memtables {
+                // Release write_lock BEFORE waiting or acquiring compaction_lock.
+                drop(ws);
+                if self.options.enable_background_compaction {
+                    let mut bg = self.lock_bg()?;
+                    while bg.immutable_count >= self.options.max_immutable_memtables
+                        && !bg.stop
+                        && !self.closed.load(Ordering::Acquire)
+                        && !self.bg_failed.load(Ordering::Acquire)
+                    {
+                        bg = self.stall_cond.wait(bg).map_err(|_| {
+                            StrataError::Internal("stall_cond poisoned".to_string())
+                        })?;
+                    }
+                } else {
+                    let _compact_guard = self.lock_compaction()?;
+                    self.flush_immutables_locked()?;
+                }
+                continue;
+            }
+
+            let (active_mem, seq) = {
+                let st = self.lock_state_read()?;
+                (Arc::clone(&st.active_memtable.mem), st.next_seq)
+            };
+            let next_seq = seq
+                .checked_add(1)
+                .ok_or_else(|| StrataError::Internal("sequence number overflow".to_string()))?;
+
+            // WAL append ALWAYS precedes MemTable mutation; on failure latch wal_broken.
+            let record = WalRecord {
+                seq,
+                kind,
+                key,
+                value,
+            };
+            let append_res = match ws.wal_writer.as_mut() {
+                Some(wal) => wal.append(&record),
+                None => Err(StrataError::Io("WAL writer is closed".to_string())),
+            };
+            if let Err(err) = append_res {
+                let _ = ws.wal_writer.take();
+                ws.wal_broken = true;
+                return Err(err);
+            }
+
+            // Mutate MemTable BEFORE publishing next_seq to readers.
+            match record.kind {
+                KeyKind::Put => active_mem.put(record.key, record.value, seq),
+                KeyKind::Delete => active_mem.delete(record.key, seq),
+            }
+
+            let should_freeze = active_mem.approx_bytes() >= self.options.memtable_size_bytes;
+            if should_freeze {
+                self.rotate_wal_and_freeze_locked(&mut ws, Some(next_seq))?;
+            } else {
+                let mut st = self.lock_state_write()?;
+                st.next_seq = next_seq;
+            }
+            return Ok(());
+        }
+    }
+
+    /// Rotates the active WAL and freezes `active_memtable` into `immutables`.
+    ///
+    /// Caller MUST hold `write_lock` (Level 1). Creates the new WAL file strictly
+    /// OUTSIDE `state.write()` (M1 advisory #3).
+    fn rotate_wal_and_freeze_locked(
+        &self,
+        ws: &mut WriteState,
+        publish_next_seq: Option<SequenceNumber>,
+    ) -> Result<()> {
+        let (new_wal_id, new_rng_seed) = {
+            let mut st = self.lock_state_write()?;
+            if let Some(seq) = publish_next_seq {
+                st.next_seq = seq;
+            }
+            let id = st.next_file_id;
+            st.next_file_id = id
+                .checked_add(1)
+                .ok_or_else(|| StrataError::Internal("file ID space exhausted".to_string()))?;
+            let seed = splitmix64_next(&mut st.rng_state);
+            (id, seed)
+        };
+
+        let new_wal_path = self.dir.join(wal_file_name(new_wal_id));
+        let new_wal = WalWriter::create(&new_wal_path, new_wal_id, self.options.sync_on_write)?;
+
+        let new_active = ManagedMemTable {
+            mem: Arc::new(MemTable::new(new_wal_id, new_rng_seed)),
+            min_wal_id: new_wal_id,
+        };
+
+        match self.lock_state_write() {
+            Ok(mut st) => {
+                let frozen = std::mem::replace(&mut st.active_memtable, new_active);
+                st.immutables.push_front(frozen);
+                if let Ok(mut bg) = self.bg_mutex.lock() {
+                    bg.immutable_count = st.immutables.len();
+                    bg.pending_flush = true;
+                    self.bg_cond.notify_one();
+                }
+            }
+            Err(e) => {
+                drop(new_wal);
+                let _ = fs::remove_file(&new_wal_path);
+                let _ = sync_dir(&self.dir);
+                return Err(e);
+            }
+        }
+
+        ws.wal_writer = Some(new_wal);
+        Ok(())
+    }
+
+    /// Flushes all currently queued immutable MemTables to L0 SSTables and commits Manifest.
+    ///
+    /// Caller MUST hold `compaction_lock` (Level 2).
+    fn flush_immutables_locked(&self) -> Result<bool> {
+        let (to_flush, prev_manifest_id, prev_manifest_next_seq, prev_manifest_min_wal_id) = {
+            let st = self.lock_state_read()?;
+            if st.immutables.is_empty() {
+                return Ok(false);
+            }
+            // Oldest-first snapshot (immutables stores newest at front).
+            let list: Vec<ManagedMemTable> = st.immutables.iter().rev().cloned().collect();
+            (
+                list,
+                st.manifest_id,
+                st.manifest_next_seq,
+                st.manifest_min_wal_id,
+            )
+        };
+
+        let mut created_paths: Vec<PathBuf> = Vec::new();
+        let mut new_level_files: Vec<LevelFile> = Vec::new();
+        let mut flushed_max_seq: Option<SequenceNumber> = None;
+
+        let build_res: Result<()> = (|| {
+            for managed in &to_flush {
+                if managed.mem.is_empty() {
+                    continue;
+                }
+                let file_id = self.allocate_file_id()?;
+                let mut builder = SstBuilder::create(
+                    &self.dir,
+                    file_id,
+                    self.options.block_size_bytes,
+                    self.options.bloom_bits_per_key,
+                )?;
+                created_paths.push(self.dir.join(sst_file_name(file_id)));
+
+                for (k, v) in managed.mem.iter() {
+                    builder.add_owned(&k, &v)?;
+                }
+                let meta = builder.finish()?;
+                flushed_max_seq =
+                    Some(flushed_max_seq.map_or(meta.max_seq, |m| m.max(meta.max_seq)));
+
+                let reader = Arc::new(SstReader::open(
+                    self.dir.join(sst_file_name(file_id)),
+                    file_id,
+                    0,
+                    Some(Arc::clone(&self.cache)),
+                )?);
+                new_level_files.push(LevelFile { meta, reader });
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = build_res {
+            drop(new_level_files);
+            remove_files_best_effort(&self.dir, &created_paths);
+            return Err(err);
+        }
+
+        // Compute new Manifest watermarks strictly from flushed SSTs and remaining MemTables.
+        let (mut candidate, new_manifest_next_seq, new_min_wal_id, needs_manifest_commit) = {
+            let st = self.lock_state_read()?;
+            let remaining_count = st.immutables.len().saturating_sub(to_flush.len());
+            let min_unflushed_wal = st
+                .immutables
+                .iter()
+                .take(remaining_count)
+                .map(|m| m.min_wal_id)
+                .chain(std::iter::once(st.active_memtable.min_wal_id))
+                .min()
+                .unwrap_or(st.active_memtable.min_wal_id);
+            let new_min_wal = st.manifest_min_wal_id.max(min_unflushed_wal);
+            let new_next_seq = match flushed_max_seq {
+                Some(max_s) => {
+                    let cand = max_s.checked_add(1).ok_or_else(|| {
+                        StrataError::Internal("flushed sequence number overflow".to_string())
+                    })?;
+                    prev_manifest_next_seq.max(cand)
+                }
+                None => prev_manifest_next_seq,
+            };
+
+            let mut vs = st.to_version_state(self.options.max_levels)?;
+            vs.apply_edit(VersionEdit::SetNextSeq(new_next_seq))?;
+            vs.apply_edit(VersionEdit::SetMinWalId(new_min_wal))?;
+            for f in &new_level_files {
+                vs.apply_edit(VersionEdit::AddFile {
+                    level: 0,
+                    meta: f.meta.clone(),
+                })?;
+            }
+            let dirty = !new_level_files.is_empty()
+                || new_next_seq != prev_manifest_next_seq
+                || new_min_wal != prev_manifest_min_wal_id;
+            (vs, new_next_seq, new_min_wal, dirty)
+        };
+
+        let new_manifest_id = if needs_manifest_commit {
+            match Manifest::commit_snapshot(&self.dir, &mut candidate, Some(prev_manifest_id)) {
+                Ok(id) => id,
+                Err(err) => {
+                    drop(new_level_files);
+                    remove_files_best_effort(&self.dir, &created_paths);
+                    return Err(err);
+                }
+            }
+        } else {
+            prev_manifest_id
+        };
+
+        let did_write_sst = !new_level_files.is_empty();
+        {
+            let mut st = self.lock_state_write()?;
+            for _ in 0..to_flush.len() {
+                st.immutables.pop_back();
+            }
+            st.levels[0].extend(new_level_files);
+            sort_l0_files(&mut st.levels[0]);
+            st.manifest_id = new_manifest_id;
+            st.manifest_next_seq = new_manifest_next_seq;
+            st.manifest_min_wal_id = new_min_wal_id;
+            st.next_file_id = st.next_file_id.max(candidate.next_file_id);
+            if did_write_sst {
+                st.flushes_completed = st.flushes_completed.saturating_add(1);
+            }
+            let should_compact = st
+                .to_version_state(self.options.max_levels)
+                .ok()
+                .and_then(|vs| pick_compaction(&vs, &self.options))
+                .is_some();
+
+            // Level 3 -> Level 4: never miss stall_cond or bg_cond wakeup.
+            if let Ok(mut bg) = self.bg_mutex.lock() {
+                bg.immutable_count = st.immutables.len();
+                bg.pending_flush = !st.immutables.is_empty();
+                if should_compact {
+                    bg.pending_compaction = true;
+                    self.bg_cond.notify_one();
+                }
+                self.stall_cond.notify_all();
+            }
+        }
+
+        // Delete WAL segments strictly older than new_min_wal_id after Manifest commit.
+        remove_obsolete_wals(&self.dir, new_min_wal_id);
+        Ok(did_write_sst)
+    }
+
+    /// Executes one compaction task, commits Manifest atomically, swaps readers,
+    /// invalidates block cache, drops retired readers, and deletes obsolete SSTs.
+    ///
+    /// Caller MUST hold `compaction_lock` (Level 2).
+    fn run_compaction_task_locked(&self, task: &CompactionTask) -> Result<()> {
+        let (input_readers, output_readers, deeper_levels, prev_manifest_id) = {
+            let st = self.lock_state_read()?;
+            let in_readers = find_readers(&st.levels[task.input_level], &task.input_files)?;
+            let out_readers = find_readers(&st.levels[task.output_level], &task.output_files)?;
+            let deeper_start = task.output_level.saturating_add(1);
+            let deeper: Vec<Vec<SstMeta>> = if deeper_start < st.levels.len() {
+                st.levels[deeper_start..]
+                    .iter()
+                    .map(|lvl| lvl.iter().map(|f| f.meta.clone()).collect())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (in_readers, out_readers, deeper, st.manifest_id)
+        };
+
+        let output = execute_compaction(
+            &self.dir,
+            task,
+            input_readers,
+            output_readers,
+            &deeper_levels,
+            &self.options,
+            || self.allocate_file_id(),
+        )?;
+
+        let created_paths: Vec<PathBuf> = if output.is_trivial_move {
+            Vec::new()
+        } else {
+            output
+                .new_ssts
+                .iter()
+                .map(|m| self.dir.join(sst_file_name(m.file_id)))
+                .collect()
+        };
+
+        // Open new readers (reopen on trivial move so reader.level() matches output_level).
+        let mut new_level_files: Vec<LevelFile> = Vec::with_capacity(output.new_ssts.len());
+        let open_res: Result<()> = (|| {
+            for meta in &output.new_ssts {
+                let reader = Arc::new(SstReader::open(
+                    self.dir.join(sst_file_name(meta.file_id)),
+                    meta.file_id,
+                    output.output_level as u32,
+                    Some(Arc::clone(&self.cache)),
+                )?);
+                new_level_files.push(LevelFile {
+                    meta: meta.clone(),
+                    reader,
+                });
+            }
+            Ok(())
+        })();
+        if let Err(err) = open_res {
+            drop(new_level_files);
+            remove_files_best_effort(&self.dir, &created_paths);
+            return Err(err);
+        }
+
+        // Build and atomically commit Manifest snapshot (preserving next_seq & min_wal_id).
+        let mut candidate = {
+            let st = self.lock_state_read()?;
+            let mut vs = st.to_version_state(self.options.max_levels)?;
+            for edit in output.into_version_edits() {
+                vs.apply_edit(edit)?;
+            }
+            vs.apply_edit(VersionEdit::SetNextFileId(st.next_file_id))?;
+            vs
+        };
+
+        let new_manifest_id =
+            match Manifest::commit_snapshot(&self.dir, &mut candidate, Some(prev_manifest_id)) {
+                Ok(id) => id,
+                Err(err) => {
+                    drop(new_level_files);
+                    remove_files_best_effort(&self.dir, &created_paths);
+                    return Err(err);
+                }
+            };
+
+        // Swap in-memory level vectors and collect retired handles.
+        let removed_in: HashSet<u64> = output.removed_input_files.iter().copied().collect();
+        let removed_out: HashSet<u64> = output.removed_output_files.iter().copied().collect();
+        let mut retired: Vec<LevelFile> = Vec::new();
+        {
+            let mut st = self.lock_state_write()?;
+            extract_matching(
+                &mut st.levels[output.input_level],
+                &removed_in,
+                &mut retired,
+            );
+            if output.output_level != output.input_level {
+                extract_matching(
+                    &mut st.levels[output.output_level],
+                    &removed_out,
+                    &mut retired,
+                );
+            }
+            st.levels[output.output_level].extend(new_level_files);
+            if output.output_level == 0 {
+                sort_l0_files(&mut st.levels[0]);
+            } else {
+                sort_non_l0_files(&mut st.levels[output.output_level]);
+            }
+            st.manifest_id = new_manifest_id;
+            st.next_file_id = st.next_file_id.max(candidate.next_file_id);
+            st.compactions_completed = st.compactions_completed.saturating_add(1);
+        }
+
+        // M2 advisory #6: invalidate cache -> drop retired readers -> unlink obsolete SSTs.
+        if !output.is_trivial_move {
+            for r in &retired {
+                self.cache.invalidate_file(r.meta.file_id);
+            }
+            let obsolete_paths: Vec<PathBuf> = retired
+                .iter()
+                .map(|r| self.dir.join(sst_file_name(r.meta.file_id)))
+                .collect();
+            drop(retired);
+            remove_files_best_effort(&self.dir, &obsolete_paths);
+        } else {
+            drop(retired);
+        }
+
+        Ok(())
+    }
+}
+
+fn bg_loop(inner: Arc<LsmEngineInner>) {
+    loop {
+        let do_flush = {
+            let Ok(mut bg) = inner.bg_mutex.lock() else {
+                break;
+            };
+            while !bg.stop && !bg.pending_flush && !bg.pending_compaction {
+                match inner.bg_cond.wait(bg) {
+                    Ok(guard) => bg = guard,
+                    Err(_) => return,
+                }
+            }
+            if bg.stop {
+                break;
+            }
+            let flush = bg.pending_flush;
+            bg.pending_flush = false;
+            bg.pending_compaction = false;
+            flush
+        };
+
+        let result: Result<()> = (|| {
+            let _compact_guard = inner.lock_compaction()?;
+            if inner.closed.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if do_flush {
+                inner.flush_immutables_locked()?;
+            }
+            loop {
+                if inner.closed.load(Ordering::Acquire) {
+                    break;
+                }
+                let task = {
+                    let st = inner.lock_state_read()?;
+                    let vs = st.to_version_state(inner.options.max_levels)?;
+                    pick_compaction(&vs, &inner.options)
+                };
+                let Some(task) = task else {
+                    break;
+                };
+                inner.run_compaction_task_locked(&task)?;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = result {
+            if let Ok(mut slot) = inner.bg_error.lock() {
+                *slot = Some(err.to_string());
+            }
+            inner.bg_failed.store(true, Ordering::Release);
+            if let Ok(mut bg) = inner.bg_mutex.lock() {
+                bg.stop = true;
+                inner.stall_cond.notify_all();
+                inner.bg_cond.notify_all();
+            }
+            break;
+        }
+    }
+}
+
+fn sort_l0_files(files: &mut [LevelFile]) {
+    files.sort_by(|a, b| {
+        b.meta
+            .max_seq
+            .cmp(&a.meta.max_seq)
+            .then_with(|| b.meta.file_id.cmp(&a.meta.file_id))
+    });
+}
+
+fn sort_non_l0_files(files: &mut [LevelFile]) {
+    files.sort_by(|a, b| {
+        a.meta
+            .min_user_key
+            .cmp(&b.meta.min_user_key)
+            .then_with(|| a.meta.file_id.cmp(&b.meta.file_id))
+    });
+}
+
+fn find_readers(level: &[LevelFile], metas: &[SstMeta]) -> Result<Vec<Arc<SstReader>>> {
+    let mut readers = Vec::with_capacity(metas.len());
+    for meta in metas {
+        let found = level
+            .iter()
+            .find(|f| f.meta.file_id == meta.file_id)
+            .ok_or_else(|| {
+                StrataError::Internal(format!(
+                    "compaction input SSTable {} not found in current state",
+                    meta.file_id
+                ))
+            })?;
+        readers.push(Arc::clone(&found.reader));
+    }
+    Ok(readers)
+}
+
+fn extract_matching(
+    level: &mut Vec<LevelFile>,
+    remove_ids: &HashSet<u64>,
+    out: &mut Vec<LevelFile>,
+) {
+    let mut idx = 0;
+    while idx < level.len() {
+        if remove_ids.contains(&level[idx].meta.file_id) {
+            out.push(level.swap_remove(idx));
+        } else {
+            idx += 1;
+        }
+    }
+}
+
+fn remove_files_best_effort(dir: &Path, paths: &[PathBuf]) {
+    let mut removed_any = false;
+    for path in paths {
+        match fs::remove_file(path) {
+            Ok(()) => removed_any = true,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(_) => {}
+        }
+    }
+    if removed_any {
+        let _ = sync_dir(dir);
+    }
+}
+
+fn remove_obsolete_wals(dir: &Path, min_wal_id: u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut removed_any = false;
+    for entry in entries.flatten() {
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            continue;
+        };
+        if let Some(wal_id) = parse_wal_id(name) {
+            if wal_id < min_wal_id {
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => removed_any = true,
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    if removed_any {
+        let _ = sync_dir(dir);
+    }
+}
+
+fn bounds_are_empty(start: Bound<&[u8]>, end: Bound<&[u8]>) -> bool {
+    match (start, end) {
+        (Bound::Included(s), Bound::Included(e)) => s > e,
+        (Bound::Included(s), Bound::Excluded(e))
+        | (Bound::Excluded(s), Bound::Included(e))
+        | (Bound::Excluded(s), Bound::Excluded(e)) => s >= e,
+        _ => false,
+    }
+}
+
+fn sst_overlaps_bounds(meta: &SstMeta, start: Bound<&[u8]>, end: Bound<&[u8]>) -> bool {
+    let min_k = meta.min_user_key.as_slice();
+    let max_k = meta.max_user_key.as_slice();
+    match start {
+        Bound::Included(s) if max_k < s => return false,
+        Bound::Excluded(s) if max_k <= s => return false,
+        _ => {}
+    }
+    match end {
+        Bound::Included(e) if min_k > e => return false,
+        Bound::Excluded(e) if min_k >= e => return false,
+        _ => {}
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use strata_common::ManualClock;
+
+    use super::*;
+    use crate::checksum::splitmix64_next;
+    use crate::manifest::CURRENT_FILE_NAME;
+
+    static NEXT_TEST_DIR_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let id = NEXT_TEST_DIR_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "stratadb-engine-test-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn small_opts(bg: bool) -> LsmOptions {
+        LsmOptions {
+            memtable_size_bytes: 512,
+            max_immutable_memtables: 2,
+            block_size_bytes: 128,
+            block_cache_bytes: 64 * 1024,
+            bloom_bits_per_key: 10,
+            l0_compaction_trigger: 3,
+            max_levels: 4,
+            l1_max_bytes: 1024,
+            level_size_multiplier: 2,
+            sync_on_write: false,
+            enable_background_compaction: bg,
+            ..LsmOptions::default()
+        }
+    }
+
+    #[test]
+    fn basic_crud_empty_binary_keys_and_btreemap_parity() -> Result<()> {
+        let dir = TempDir::new("crud");
+        let engine = LsmEngine::open_with_options(dir.path(), small_opts(false))?;
+        let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+
+        // Edge-case keys and empty value vs tombstone.
+        let special = vec![
+            (b"".to_vec(), b"".to_vec()),
+            (b"\x00".to_vec(), b"nul".to_vec()),
+            (b"a".to_vec(), b"".to_vec()),
+            (b"a\x00".to_vec(), b"a-nul".to_vec()),
+            (b"a\xff".to_vec(), b"a-ff".to_vec()),
+            (b"\xff\xff".to_vec(), b"max".to_vec()),
+        ];
+        for (k, v) in special {
+            engine.put(k.clone(), v.clone())?;
+            model.insert(k, v);
+        }
+        assert_eq!(engine.get(b"")?, Some(Vec::new()));
+        assert_eq!(engine.get(b"a")?, Some(Vec::new()));
+        engine.delete(b"a")?;
+        model.remove(b"a".as_slice());
+        assert_eq!(engine.get(b"a")?, None);
+        assert_eq!(engine.get(b"")?, Some(Vec::new()));
+        assert_eq!(engine.get(b"a\x00")?, Some(b"a-nul".to_vec()));
+
+        // Deterministic randomized workload across multiple flushes.
+        let mut rng = 0xCAFE_BABE_1234_5678u64;
+        for _ in 0..250 {
+            let r = splitmix64_next(&mut rng);
+            let k = format!("k{:03}", r % 40).into_bytes();
+            match (r >> 8) % 3 {
+                0 => {
+                    let v = format!("v{r}").into_bytes();
+                    engine.put(k.clone(), v.clone())?;
+                    model.insert(k, v);
+                }
+                1 => {
+                    engine.delete(&k)?;
+                    model.remove(&k);
+                }
+                _ => {
+                    assert_eq!(engine.get(&k)?, model.get(&k).cloned());
+                }
+            }
+        }
+
+        let expected: Vec<KvPair> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        assert_eq!(engine.scan_all()?, expected);
+        assert_eq!(engine.scan(b"k010", b"k020")?, {
+            model
+                .range(b"k010".to_vec()..b"k020".to_vec())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<Vec<_>>()
+        });
+        assert!(engine.scan(b"z", b"a")?.is_empty());
+        assert!(engine
+            .scan_bounds(Bound::Excluded(b"b"), Bound::Included(b"b"))?
+            .is_empty());
+        assert_eq!(
+            engine.scan_bounds(Bound::Included(b"k010"), Bound::Included(b"k012"))?,
+            model
+                .range(b"k010".to_vec()..=b"k012".to_vec())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<Vec<_>>()
+        );
+
+        engine.flush()?;
+        assert_eq!(engine.scan_all()?, expected);
+        engine.compact()?;
+        assert_eq!(engine.scan_all()?, expected);
+        engine.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn persistence_reopen_wal_replay_and_sync_on_write() -> Result<()> {
+        for sync_on_write in [false, true] {
+            let dir = TempDir::new(&format!("persist_{sync_on_write}"));
+            let mut opts = small_opts(false);
+            opts.sync_on_write = sync_on_write;
+            opts.memtable_size_bytes = 64 * 1024; // Keep writes in WAL without auto-flush.
+
+            {
+                let engine = LsmEngine::open_with_options(dir.path(), opts.clone())?;
+                engine.put(b"flushed".to_vec(), b"one".to_vec())?;
+                engine.flush()?;
+                engine.put(b"wal_only".to_vec(), b"two".to_vec())?;
+                engine.put(b"empty_val".to_vec(), Vec::new())?;
+                engine.delete(b"flushed")?;
+                // Drop without explicit close() to simulate ungraceful process exit.
+            }
+
+            let reopened = LsmEngine::open_with_options(dir.path(), opts)?;
+            assert_eq!(reopened.get(b"flushed")?, None);
+            assert_eq!(reopened.get(b"wal_only")?, Some(b"two".to_vec()));
+            assert_eq!(reopened.get(b"empty_val")?, Some(Vec::new()));
+            reopened.close()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn torn_wal_tail_recovers_while_mid_log_corruption_fails() -> Result<()> {
+        let dir = TempDir::new("wal_recovery");
+        let opts = LsmOptions {
+            memtable_size_bytes: 64 * 1024,
+            enable_background_compaction: false,
+            ..LsmOptions::default()
+        };
+        {
+            let engine = LsmEngine::open_with_options(dir.path(), opts.clone())?;
+            engine.put(b"good".to_vec(), b"value".to_vec())?;
+        }
+
+        // Find active WAL and append 5 truncated bytes (torn header at EOF).
+        let wal_path = fs::read_dir(dir.path())?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("wal"))
+            .expect("wal file exists");
+        let mut bytes = fs::read(&wal_path)?;
+        bytes.extend_from_slice(&[0x12, 0x34, 0x56, 0x78, 0x9A]);
+        fs::write(&wal_path, &bytes)?;
+
+        {
+            let engine = LsmEngine::open_with_options(dir.path(), opts.clone())?;
+            assert_eq!(engine.get(b"good")?, Some(b"value".to_vec()));
+            engine.flush()?;
+        }
+
+        // Now corrupt a mid-log byte in a fresh WAL -> must return Corruption.
+        let dir2 = TempDir::new("wal_corrupt");
+        {
+            let engine = LsmEngine::open_with_options(dir2.path(), opts.clone())?;
+            engine.put(b"k1".to_vec(), b"v1".to_vec())?;
+            engine.put(b"k2".to_vec(), b"v2".to_vec())?;
+        }
+        let wal_path2 = fs::read_dir(dir2.path())?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("wal"))
+            .expect("wal file exists");
+        let mut bytes2 = fs::read(&wal_path2)?;
+        bytes2[10] ^= 0xFF;
+        fs::write(&wal_path2, &bytes2)?;
+        assert!(matches!(
+            LsmEngine::open_with_options(dir2.path(), opts),
+            Err(StrataError::Corruption(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_current_with_existing_db_files_returns_corruption() -> Result<()> {
+        let dir = TempDir::new("missing_current");
+        let opts = small_opts(false);
+        {
+            let engine = LsmEngine::open_with_options(dir.path(), opts.clone())?;
+            engine.put(b"k".to_vec(), b"v".to_vec())?;
+            engine.flush()?;
+        }
+        fs::remove_file(dir.path().join(CURRENT_FILE_NAME))?;
+        assert!(matches!(
+            LsmEngine::open_with_options(dir.path(), opts),
+            Err(StrataError::Corruption(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn zombie_key_prevention_and_manual_clock_backward_jump() -> Result<()> {
+        let dir = TempDir::new("zombie_clock");
+        let clock = Arc::new(ManualClock::new(1000));
+        let mut opts = small_opts(false);
+        opts.clock = Arc::clone(&clock) as Arc<dyn strata_common::Clock>;
+
+        let engine = LsmEngine::open_with_options(dir.path(), opts)?;
+        engine.put(b"victim".to_vec(), b"old-value".to_vec())?;
+        engine.flush()?;
+        engine.compact()?; // Push "victim" into bottommost level (L3).
+
+        // Move clock backwards dramatically; sequence numbers must stay authoritative.
+        clock.set(1);
+        engine.delete(b"victim")?;
+        engine.flush()?;
+        assert_eq!(engine.get(b"victim")?, None);
+
+        // Partial compaction still must not resurrect "victim".
+        engine.put(b"filler".to_vec(), b"x".to_vec())?;
+        engine.flush()?;
+        engine.compact()?;
+        assert_eq!(engine.get(b"victim")?, None);
+        assert_eq!(engine.get(b"filler")?, Some(b"x".to_vec()));
+
+        // Verify bottommost level is the only non-empty level after compact().
+        let st = engine.stats();
+        assert_eq!(&st.level_file_counts[..3], &[0, 0, 0]);
+        assert!(st.compactions_completed >= 1);
+        engine.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn partial_flush_preserves_concurrent_writes_on_reopen() -> Result<()> {
+        let dir = TempDir::new("partial_flush");
+        let mut opts = small_opts(false);
+        opts.memtable_size_bytes = 256;
+
+        let expected: BTreeMap<Vec<u8>, Vec<u8>> = {
+            let engine = LsmEngine::open_with_options(dir.path(), opts.clone())?;
+            let mut map = BTreeMap::new();
+            for i in 0..20u32 {
+                let k = format!("key-{i:03}").into_bytes();
+                let v = vec![b'A' + (i as u8 % 26); 64];
+                engine.put(k.clone(), v.clone())?;
+                map.insert(k, v);
+            }
+            // Write one more small key that remains in the active MemTable without flush().
+            engine.put(b"in_active_wal".to_vec(), b"must_survive".to_vec())?;
+            map.insert(b"in_active_wal".to_vec(), b"must_survive".to_vec());
+            map
+        };
+
+        let reopened = LsmEngine::open_with_options(dir.path(), opts)?;
+        for (k, v) in expected {
+            assert_eq!(reopened.get(&k)?, Some(v), "missing key {:?}", k);
+        }
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn backpressure_with_bg_disabled_and_enabled() -> Result<()> {
+        for bg in [false, true] {
+            let dir = TempDir::new(&format!("bp_{bg}"));
+            let mut opts = small_opts(bg);
+            opts.memtable_size_bytes = 128;
+            opts.max_immutable_memtables = 1;
+            let engine = LsmEngine::open_with_options(dir.path(), opts)?;
+            for i in 0..60u32 {
+                engine.put(format!("bp-{i:03}").into_bytes(), vec![b'Z'; 48])?;
+            }
+            assert_eq!(engine.scan_all()?.len(), 60);
+            engine.close()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wal_broken_latches_errors_without_mutating_memtable() -> Result<()> {
+        let dir = TempDir::new("wal_broken");
+        let engine = LsmEngine::open_with_options(dir.path(), small_opts(false))?;
+        engine.put(b"ok".to_vec(), b"1".to_vec())?;
+
+        // Simulate a latched WAL write failure.
+        {
+            let mut ws = engine.inner.lock_write()?;
+            let _ = ws.wal_writer.take();
+            ws.wal_broken = true;
+        }
+        assert!(matches!(
+            engine.put(b"bad".to_vec(), b"2".to_vec()),
+            Err(StrataError::Io(_))
+        ));
+        assert!(matches!(engine.delete(b"ok"), Err(StrataError::Io(_))));
+        assert!(matches!(engine.flush(), Err(StrataError::Io(_))));
+        assert_eq!(engine.get(b"ok")?, Some(b"1".to_vec()));
+        assert_eq!(engine.get(b"bad")?, None);
+        engine.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_read_write_scan_flush_compact_stress() -> Result<()> {
+        let dir = TempDir::new("concurrent");
+        let engine = Arc::new(LsmEngine::open_with_options(dir.path(), small_opts(true))?);
+
+        let mut handles = Vec::new();
+        for tid in 0..4u32 {
+            let e = Arc::clone(&engine);
+            handles.push(thread::spawn(move || -> Result<()> {
+                for i in 0..100u32 {
+                    let k = format!("t{tid}-k{:02}", i % 25).into_bytes();
+                    if i % 5 == 0 {
+                        e.delete(&k)?;
+                    } else {
+                        e.put(k.clone(), format!("v{tid}-{i}").into_bytes())?;
+                    }
+                    let _ = e.get(&k)?;
+                    if i % 15 == 0 {
+                        let _ = e.scan(b"t0", b"t9")?;
+                    }
+                    if i % 40 == 0 {
+                        let _ = e.flush();
+                    }
+                }
+                Ok(())
+            }));
+        }
+
+        // Dedicated compaction trigger thread.
+        let ec = Arc::clone(&engine);
+        let compactor = thread::spawn(move || -> Result<()> {
+            for _ in 0..3 {
+                ec.compact()?;
+            }
+            Ok(())
+        });
+
+        for h in handles {
+            h.join().expect("worker thread panicked")?;
+        }
+        compactor.join().expect("compactor thread panicked")?;
+
+        // Verify scan_all matches individual get() calls with no inconsistencies.
+        let all = engine.scan_all()?;
+        for (k, v) in &all {
+            assert_eq!(engine.get(k)?, Some(v.clone()));
+        }
+        assert!(engine.stats().flushes_completed >= 1);
+        Arc::try_unwrap(engine)
+            .unwrap_or_else(|_| panic!("stray Arc reference"))
+            .close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn cache_invalidation_and_obsolete_sst_cleanup_on_compaction() -> Result<()> {
+        let dir = TempDir::new("cache_inv");
+        let engine = LsmEngine::open_with_options(dir.path(), small_opts(false))?;
+        for round in 0..4u8 {
+            for i in 0..10u8 {
+                engine.put(vec![b'a' + i], vec![round; 32])?;
+            }
+            engine.flush()?;
+        }
+        // Populate block cache.
+        for i in 0..10u8 {
+            assert_eq!(engine.get(&[b'a' + i])?, Some(vec![3u8; 32]));
+        }
+        let before = engine.stats();
+        assert!(before.cache_bytes_used > 0);
+
+        engine.compact()?;
+        let after = engine.stats();
+        assert!(after.cache_bytes_used < before.cache_bytes_used);
+
+        // No unreferenced .sst files may remain on disk.
+        let live_count: usize = after.level_file_counts.iter().sum();
+        let disk_ssts = fs::read_dir(dir.path())?
+            .flatten()
+            .filter(|e| e.file_name().to_str().and_then(parse_sst_id).is_some())
+            .count();
+        assert_eq!(disk_ssts, live_count);
+        engine.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_idempotency_and_drop_cleanup() -> Result<()> {
+        let dir = TempDir::new("shutdown");
+        let engine = LsmEngine::open_with_options(dir.path(), small_opts(true))?;
+        engine.put(b"a".to_vec(), b"1".to_vec())?;
+        engine.shutdown()?;
+        engine.shutdown()?;
+        assert!(engine.put(b"b".to_vec(), b"2".to_vec()).is_err());
+        drop(engine);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_fd_leak_across_repeated_open_write_flush_compact_drop() -> Result<()> {
+        fn open_fds_under(dir: &Path) -> usize {
+            let prefix = dir.canonicalize().expect("canonicalize temp dir");
+            fs::read_dir("/proc/self/fd")
+                .expect("read /proc/self/fd")
+                .flatten()
+                .filter_map(|entry| fs::read_link(entry.path()).ok())
+                .filter(|target| target.starts_with(&prefix))
+                .count()
+        }
+
+        let dir = TempDir::new("fd_leak");
+        let opts = small_opts(true);
+        assert_eq!(open_fds_under(dir.path()), 0);
+
+        for cycle in 0..10u32 {
+            let e = LsmEngine::open_with_options(dir.path(), opts.clone())?;
+            for i in 0..15u32 {
+                e.put(format!("fd-{cycle}-{i}").into_bytes(), vec![b'x'; 32])?;
+            }
+            e.flush()?;
+            e.compact()?;
+            assert!(open_fds_under(dir.path()) >= 1);
+            drop(e);
+            assert_eq!(
+                open_fds_under(dir.path()),
+                0,
+                "FD leak detected after cycle {cycle}"
+            );
+        }
+        Ok(())
+    }
+}

@@ -38,7 +38,7 @@ All multi-byte integers across **every** on-disk format in `strata-storage` are 
 | `MAX_USER_KEY_LEN` | `16 * 1024 * 1024` (16 MiB) | `key.rs`, WAL, SSTable, Manifest |
 | `MAX_VALUE_LEN` | `48 * 1024 * 1024` (48 MiB) | WAL, SSTable Data block |
 | `MAX_WAL_RECORD_SIZE` | `64 * 1024 * 1024 + 17` (64 MiB + 17 B) | WAL payload bound |
-| `MAX_MANIFEST_RECORD_SIZE` | `32 * 1024 * 1024` (32 MiB) | Manifest `VersionEdit` payload bound |
+| `MAX_MANIFEST_RECORD_SIZE` | `33 * 1024 * 1024` (33 MiB) | Manifest `VersionEdit` payload bound (fits `2 * MAX_USER_KEY_LEN + 53`) |
 | `BLOOM_MAX_BYTES` | `64 * 1024 * 1024` (64 MiB) | Bloom filter decode bound |
 
 All length fields are validated against these bounds **before** heap allocation.
@@ -181,7 +181,7 @@ Every valid SSTable contains at least 1 Data Block and 1 Index Block entry; empt
 
 ### 1.6 Manifest Format (`CURRENT` + `MANIFEST-{:06}`)
 
-- **`CURRENT`**: UTF-8 text `"MANIFEST-{:06}\n"` (trailing `\n` optional when trimmed). Reject empty, `/`, `\`, `..`, missing `"MANIFEST-"` prefix, or invalid decimal `u64` ID with `StrataError::Corruption`.
+- **`CURRENT`**: UTF-8 text `"MANIFEST-{:06}\n"` (single optional trailing `\n` stripped via `strip_suffix('\n')`; reject `\r\n`, `\n\n`, whitespace, empty, `/`, `\`, `..`, missing `"MANIFEST-"` prefix, or invalid decimal `u64` ID with `StrataError::Corruption`).
 - **`MANIFEST-{:06}`**:
   - 12-byte header: `[magic: u64 LE = 0x464D_4154_4152_5453][version: u32 LE = 1]`.
   - Followed by zero or more CRC32C-framed `VersionEdit` records:
@@ -202,7 +202,7 @@ Every valid SSTable contains at least 1 Data Block and 1 Index Block entry; empt
 | `4` | `SetNextSeq` | `[next_seq: u64 LE]` |
 | `5` | `SetMinWalId` | `[min_wal_id: u64 LE]` |
 
-`AddFile` validates `min_key_len <= MAX_USER_KEY_LEN`, `max_key_len <= MAX_USER_KEY_LEN`, `min_user_key <= max_user_key`, `min_seq <= max_seq`, and `level < max_levels`.
+`AddFile` validates `min_key_len <= MAX_USER_KEY_LEN`, `max_key_len <= MAX_USER_KEY_LEN`, `min_user_key <= max_user_key`, `min_seq <= max_seq`, `entry_count >= 1`, `file_size >= SST_FOOTER_SIZE`, unique `file_id` across all levels, and `level < max_levels`.
 
 #### Atomic Manifest Rewrite and Orphan Cleanup
 

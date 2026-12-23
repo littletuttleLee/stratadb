@@ -8,7 +8,10 @@
 pub mod bloom;
 pub mod cache;
 pub mod checksum;
+pub mod compaction;
+pub mod engine;
 pub mod key;
+pub mod manifest;
 pub mod memory;
 pub mod memtable;
 pub mod merge_iter;
@@ -17,6 +20,7 @@ pub mod skiplist;
 pub mod sstable;
 pub mod wal;
 
+pub use engine::LsmEngine;
 pub use memory::InMemoryEngine;
 pub use options::{LsmOptions, LsmStats};
 
