@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-12-23
 - **Deciders**: Chief Architect, Storage & Distributed Engineer (Phase 1 M1)
+- **Amendments**: 2026-12-23 (M3 iter 2) — added fixed 20-byte Manifest snapshot footer and mandatory metadata edit rules (§1.1, §1.6, §1.7), strict bijective `{:06}` filename parsing and `active_manifest_id >= 1` (§1.2, §1.6), pre-commit vs post-commit `sync_dir` non-deletion contract (§1.6), single-process DB directory ownership note (§1.6), and aligned §1.8 lock hierarchy with `engine.rs` (`bg_handle`, `bg_mutex`, `bg_error`, `wal_writer` under `write_lock`).
 
 ## Context
 
@@ -32,6 +33,9 @@ All multi-byte integers across **every** on-disk format in `strata-storage` are 
 | `MANIFEST_FORMAT_VERSION` | `1u32` | Manifest header |
 | `MANIFEST_MAGIC` | `0x464D_4154_4152_5453u64` (`*b"STRATAMF"` LE) | Manifest header |
 | `MANIFEST_HEADER_SIZE` | `12usize` (`8` magic + `4` version) | Manifest header |
+| `MANIFEST_FOOTER_MAGIC` | `0x4546_4D54_4152_5453u64` (`*b"STRATMFE"` LE) | Manifest snapshot footer |
+| `MANIFEST_FOOTER_SIZE` | `20usize` (`8` record_count + `8` footer_magic + `4` snapshot_crc32c) | Manifest snapshot footer |
+| `MAX_CURRENT_FILE_BYTES` | `64usize` | `CURRENT` pointer file bound |
 | `BLOOM_FORMAT_VERSION` | `1u8` | Bloom filter payload |
 | `BLOOM_HEADER_SIZE` | `6usize` (`1` version + `1` k + `4` bit_array_len) | Bloom filter payload |
 | `INTERNAL_KEY_OVERHEAD` | `13usize` (`4` key_len + `8` seq + `1` kind) | `key.rs`, Data/Index blocks |
@@ -48,13 +52,13 @@ All length fields are validated against these bounds **before** heap allocation.
 ```text
 <db_dir>/
   CURRENT              # Active manifest pointer: "MANIFEST-{:06}\n"
-  MANIFEST-{:06}       # Atomic CRC32C-framed VersionEdit snapshot (12-byte header + edits)
+  MANIFEST-{:06}       # Atomic CRC32C-framed VersionEdit snapshot (12-byte header + edits + 20-byte footer)
   {:06}.wal            # Write-ahead log segment(s) (6+ digit zero-padded decimal u64 id)
   {:06}.sst            # Immutable SSTable file(s) (6+ digit zero-padded decimal u64 id)
   *.tmp                # Transient staging files (always deleted on recovery)
 ```
 
-Rust's `{:06}` formatter pads IDs `0..=999_999` to 6 digits and formats IDs `>= 1_000_000` at full decimal width without truncation.
+Rust's `{:06}` formatter pads IDs `0..=999_999` to 6 digits and formats IDs `>= 1_000_000` at full decimal width without truncation. Canonical filename parsing is bijective with `{:06}`: digits must have length `>= 6` and no extra leading zeros when length `> 6` (e.g., `000001` and `1234567` are valid; `1`, `2`, `15`, and `0000001` are non-canonical and ignored as non-DB files by open/cleanup). Active Manifest IDs must satisfy `id >= 1` (`MANIFEST-000000` is rejected in `CURRENT`/load, though still recognized as an orphan during cleanup).
 
 ### 1.3 `InternalKey` Ordering and Wire Encoding
 
@@ -181,16 +185,23 @@ Every valid SSTable contains at least 1 Data Block and 1 Index Block entry; empt
 
 ### 1.6 Manifest Format (`CURRENT` + `MANIFEST-{:06}`)
 
-- **`CURRENT`**: UTF-8 text `"MANIFEST-{:06}\n"` (single optional trailing `\n` stripped via `strip_suffix('\n')`; reject `\r\n`, `\n\n`, whitespace, empty, `/`, `\`, `..`, missing `"MANIFEST-"` prefix, or invalid decimal `u64` ID with `StrataError::Corruption`).
+- **`CURRENT`**: Must be a regular file (not symlink, dangling symlink, directory, or FIFO). UTF-8 text canonical `"MANIFEST-{:06}"` with `id >= 1` and at most one trailing `\n` (`<= MAX_CURRENT_FILE_BYTES = 64` bytes; stripped via `strip_suffix('\n')`; reject `\r\n`, `\n\n`, whitespace, empty, `/`, `\`, `..`, missing `"MANIFEST-"` prefix, non-canonical digits, `id == 0`, or invalid decimal `u64` ID with `StrataError::Corruption`).
 - **`MANIFEST-{:06}`**:
+  - Must be a regular file (not symlink, directory, or FIFO); `file_len >= 32`.
   - 12-byte header: `[magic: u64 LE = 0x464D_4154_4152_5453][version: u32 LE = 1]`.
-  - Followed by zero or more CRC32C-framed `VersionEdit` records:
+  - Followed by `record_count` (`>= 3`) CRC32C-framed `VersionEdit` records (streamed with pre-allocation bounds checks via `BufReader`):
     ```text
     [payload_len: u32 LE][crc32c: u32 LE][tag: u8][body: payload_len - 1 bytes]
     ```
   - `crc32c` covers `[tag || body]` (`payload_len` bytes).
-  - `1 <= payload_len <= MAX_MANIFEST_RECORD_SIZE` and `payload_len as u64 <= remaining - 8`.
-  - **Strict corruption policy**: Because Manifest files are always replaced atomically via full snapshot rewrite (never appended in place across crashes), **any** truncation, bad magic/version, out-of-bounds length, unknown tag, trailing byte inside payload, or CRC32C mismatch returns `StrataError::Corruption`.
+  - `1 <= payload_len <= MAX_MANIFEST_RECORD_SIZE` and `payload_len as u64 <= remaining - 8` (checked before allocating each record payload).
+  - Terminated by a fixed 20-byte Snapshot Footer (never a `VersionEdit` tag — tag `6` stays invalid):
+    ```text
+    [record_count: u64 LE][footer_magic: u64 LE = 0x4546_4D54_4152_5453][snapshot_crc32c: u32 LE]
+    ```
+    where `snapshot_crc32c` covers `file[0 .. file_len - 4]` (12-byte header + all framed records including their 8-byte headers + `record_count` + `footer_magic`). Before streaming records, pre-validate `footer_magic == MANIFEST_FOOTER_MAGIC` and `3 <= footer_record_count <= (body_end - 12) / 9`.
+  - **Mandatory snapshot invariants**: `SetNextFileId`, `SetNextSeq`, and `SetMinWalId` each appear **exactly once**; `active_manifest_id >= 1`, `active_manifest_id < next_file_id`, `min_wal_id <= next_file_id`, and every live SSTable satisfies `file_id < next_file_id && file_id != active_manifest_id`.
+  - **Strict corruption policy**: Because Manifest files are always replaced atomically via full snapshot rewrite (never appended in place across crashes), **any** truncation (including at record boundaries), trailing bytes after the footer, bad header/footer magic, bad version, record-count mismatch, missing/duplicate mandatory metadata record, out-of-bounds length, unknown tag, trailing byte inside payload, or per-record/snapshot CRC32C mismatch returns `StrataError::Corruption`.
 
 #### `VersionEdit` Variants
 
@@ -206,14 +217,14 @@ Every valid SSTable contains at least 1 Data Block and 1 Index Block entry; empt
 
 #### Atomic Manifest Rewrite and Orphan Cleanup
 
-1. Serialize full snapshot (`SetNextFileId`, `SetNextSeq`, `SetMinWalId`, and `AddFile` for all live SSTables) into `MANIFEST-{new_id:06}.tmp`.
+1. Validate the full `VersionState` snapshot, then serialize header + `SetNextFileId`, `SetNextSeq`, `SetMinWalId`, `AddFile` for all live SSTables + the 20-byte Snapshot Footer into `MANIFEST-{new_id:06}.tmp`.
 2. `sync_all()` on `MANIFEST-{new_id:06}.tmp`.
 3. `rename()` to `MANIFEST-{new_id:06}` + parent dir `sync_all()`.
 4. Write `"MANIFEST-{new_id:06}\n"` to `CURRENT.tmp` + `sync_all()`.
-5. `rename("CURRENT.tmp", "CURRENT")` + parent dir `sync_all()`.
-6. Remove superseded `MANIFEST-{old:06}` file(s) + parent dir `sync_all()`.
+5. `rename("CURRENT.tmp", "CURRENT")` (commit point) + parent dir `sync_all()`.
+6. Remove superseded regular `MANIFEST-{old:06}` file(s) (`file_type().is_file()`) + parent dir `sync_all()`.
 
-Orphan cleanup runs on `open()` strictly **after** Manifest load and WAL replay succeed: remove all `*.tmp` files, unreferenced `{:06}.sst` files, superseded `MANIFEST-{:06}` files, and `{:06}.wal` files with `wal_id < min_wal_id`; then `sync_all()` parent directory if any file was deleted.
+Once `rename("CURRENT.tmp", "CURRENT")` succeeds, callers **must not** delete newly created SSTs, obsolete SSTs, or obsolete WALs if the trailing `sync_dir()` fails (and superseded `MANIFEST-{old:06}` removal is skipped on `PostCommitSync`); callers install the new in-memory state and latch a fatal error instead. Orphan cleanup runs on `open()` strictly **after** Manifest load and WAL replay succeed: remove all `*.tmp` files, unreferenced canonical `{:06}.sst` files, superseded canonical `MANIFEST-{:06}` files, and canonical `{:06}.wal` files with `wal_id < min_wal_id` (non-canonical filenames are ignored as unrelated non-DB files); then `sync_all()` parent directory if any file was deleted. Phase 1 assumes single-process DB directory ownership (no advisory `LOCK` file).
 
 ### 1.7 CRC32C Coverage Summary
 
@@ -223,14 +234,16 @@ Orphan cleanup runs on `open()` strictly **after** Manifest load and WAL replay 
 | SSTable Data / Index / Bloom block | `payload[0..payload_len] \|\| [compression_type]` | last 4 bytes of block (`u32 LE`) |
 | SSTable Footer | `footer[0..44]` (handles, `version`, `magic`) | `footer[44..48]` (`u32 LE`) |
 | Manifest `VersionEdit` record | `payload[0..payload_len]` (`tag..=body`) | record header bytes `4..8` (`u32 LE`) |
+| Manifest snapshot footer | `file[0 .. file_len - 4]` (12 B header + all framed records + `record_count` + `footer_magic`) | `footer[16..20]` (`u32 LE`) |
 
 ### 1.8 Lock Ordering, Concurrency, Shutdown, and Tombstone GC
 
 Strict acyclic lock hierarchy (never invert):
-1. `write_lock: Mutex<()>` — serializes foreground `put`/`delete`, WAL append, `next_seq` allocation, MemTable insert, and freeze check.
+0. `LsmEngine::bg_handle: Mutex<Option<JoinHandle<()>>>` — serializes shutdown/join of the background compaction thread.
+1. `write_lock: Mutex<WriteState>` — serializes foreground `put`/`delete`, `wal_writer`/`wal_broken`, WAL append, `next_seq` allocation, MemTable insert, and freeze check.
 2. `compaction_lock: Mutex<()>` — serializes flush/compaction execution and Manifest commits. Neither `write_lock` nor `compaction_lock` may acquire the other.
-3. `state: RwLock<DbState>` — short-held lock for `active_memtable`, `immutables`, `wal_writer`, version levels/readers, sequence/file counters, and stats. No disk I/O runs under `state`.
-4. Leaf locks (never acquire any other lock while held): `BlockCache::inner` (`Mutex`), `SkipList::inner` (`RwLock`).
+3. `state: RwLock<DbState>` — short-held lock for `active_memtable`, `immutables`, version levels/readers, sequence/file/manifest counters, and stats. No disk I/O runs under `state`.
+4. Leaf locks (never acquire any other lock while held): `bg_mutex: Mutex<BgControl>`, `bg_error: Mutex<Option<String>>`, `BlockCache::inner` (`Mutex`), `SkipList::inner` (`RwLock`). (`bg_mutex.immutable_count` is updated strictly under `state.write()` (`3 -> 4`), and `bg_handle` (`0`) acquires `bg_mutex` (`4`).)
 
 - **Synchronous `flush()`**: Acquire `write_lock` → rotate non-empty active MemTable to `immutables` and open new WAL under `state.write()` → release `write_lock` → acquire `compaction_lock` → flush `immutables` to L0 SSTables, commit Manifest, and drop obsolete WALs.
 - **Backpressure**: When `immutables.len() >= max_immutable_memtables`, writers wait on a `Condvar` after releasing locks (or trigger synchronous flush via `compaction_lock` when background compaction is disabled).

@@ -12,13 +12,13 @@ use strata_common::{Key, KvPair, Result, StorageEngine, StrataError, Value};
 use crate::cache::BlockCache;
 use crate::checksum::splitmix64_next;
 use crate::compaction::{
-    execute_compaction, pick_compaction, pick_full_compaction_step,
+    execute_compaction, level_target_bytes, pick_compaction, pick_full_compaction_step,
     plan_full_compaction_bottom_pass, CompactionTask,
 };
 use crate::key::{KeyKind, SequenceNumber, MAX_USER_KEY_LEN};
 use crate::manifest::{
-    cleanup_orphans, parse_manifest_id, parse_sst_id, parse_wal_id, Manifest, VersionEdit,
-    VersionState,
+    cleanup_orphans, parse_manifest_id, parse_sst_id, parse_wal_id, Manifest, ManifestCommitError,
+    VersionEdit, VersionState,
 };
 use crate::memtable::MemTable;
 use crate::merge_iter::{from_memtable, from_sst, MergeSource, MergingIterator};
@@ -76,9 +76,11 @@ impl DbState {
         vs.next_seq = self.manifest_next_seq;
         vs.min_wal_id = self.manifest_min_wal_id;
         for (level_idx, files) in self.levels.iter().enumerate() {
+            let level = u32::try_from(level_idx)
+                .map_err(|_| StrataError::Internal("level index exceeds u32::MAX".to_string()))?;
             for f in files {
                 vs.apply_edit(VersionEdit::AddFile {
-                    level: level_idx as u32,
+                    level,
                     meta: f.meta.clone(),
                 })?;
             }
@@ -90,6 +92,26 @@ impl DbState {
         self.levels[level]
             .iter()
             .fold(0u64, |acc, f| acc.saturating_add(f.meta.file_size))
+    }
+
+    /// O(max_levels) trigger check matching `pick_compaction` without cloning SST metadata.
+    fn needs_compaction(&self, options: &LsmOptions) -> bool {
+        let max_levels = self.levels.len();
+        if max_levels < 2 {
+            return false;
+        }
+        if self.levels[0].len() >= options.l0_compaction_trigger {
+            return true;
+        }
+        let bottom = max_levels - 1;
+        for level in 1..bottom {
+            if !self.levels[level].is_empty()
+                && self.level_bytes(level) > level_target_bytes(options, level)
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -132,6 +154,10 @@ struct LsmEngineInner {
 }
 
 /// Durable, crash-recoverable, pure-`std` Leveled LSM-Tree storage engine.
+///
+/// Phase 1 assumes single-process ownership of the database directory (no
+/// advisory `LOCK` file is created; do not open the same directory concurrently
+/// from multiple `LsmEngine` instances or processes).
 pub struct LsmEngine {
     inner: Arc<LsmEngineInner>,
     bg_handle: Mutex<Option<JoinHandle<()>>>,
@@ -146,6 +172,8 @@ impl LsmEngine {
     /// Opens (or creates) an [`LsmEngine`] at `dir` using custom `options`.
     pub fn open_with_options(dir: impl AsRef<Path>, options: LsmOptions) -> Result<Self> {
         options.validate()?;
+        u32::try_from(options.max_levels)
+            .map_err(|_| StrataError::Internal("max_levels exceeds u32::MAX".to_string()))?;
         let dir = dir.as_ref().to_path_buf();
 
         let dir_existed = dir.exists();
@@ -154,11 +182,14 @@ impl LsmEngine {
             sync_dir(&dir)?;
         }
 
-        // Scan directory for existing WALs and maximum seen file IDs across all DB files.
+        // Scan directory for existing regular WALs and maximum seen file IDs across all DB files.
         let mut max_seen_id: Option<u64> = None;
         let mut wal_ids: Vec<u64> = Vec::new();
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
+            if !entry.file_type().ok().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
             let os_name = entry.file_name();
             let Some(name) = os_name.to_str() else {
                 continue;
@@ -176,6 +207,7 @@ impl LsmEngine {
             }
         }
         wal_ids.sort_unstable();
+        wal_ids.dedup();
 
         // Load Manifest (rejects missing CURRENT if any live DB file exists).
         let cache = Arc::new(BlockCache::new(options.block_cache_bytes));
@@ -187,7 +219,8 @@ impl LsmEngine {
                 initial.next_file_id = 1;
                 initial.next_seq = 0;
                 initial.min_wal_id = 0;
-                let id = Manifest::commit_snapshot(&dir, &mut initial, None)?;
+                let id = Manifest::commit_snapshot(&dir, &mut initial, None)
+                    .map_err(ManifestCommitError::into_error)?;
                 (initial, id)
             }
         };
@@ -203,13 +236,15 @@ impl LsmEngine {
         // Open and strictly verify all live SSTable readers against Manifest metadata.
         let mut levels: Vec<Vec<LevelFile>> = vec![Vec::new(); options.max_levels];
         for (level_idx, metas) in version_state.levels.iter().enumerate() {
+            let level_u32 = u32::try_from(level_idx)
+                .map_err(|_| StrataError::Internal("level index exceeds u32::MAX".to_string()))?;
             let mut level_files = Vec::with_capacity(metas.len());
             for meta in metas {
                 let path = dir.join(sst_file_name(meta.file_id));
                 let reader = Arc::new(SstReader::open(
                     &path,
                     meta.file_id,
-                    level_idx as u32,
+                    level_u32,
                     Some(Arc::clone(&cache)),
                 )?);
                 if reader.file_size() != meta.file_size {
@@ -270,6 +305,11 @@ impl LsmEngine {
         // Create a fresh active WAL segment before cleanup so it is strictly newer than replayed WALs.
         let mut next_file_id = version_state.next_file_id;
         let new_wal_id = next_file_id;
+        if new_wal_id < manifest_min_wal_id {
+            return Err(StrataError::Corruption(format!(
+                "allocated WAL id {new_wal_id} < manifest min_wal_id {manifest_min_wal_id}"
+            )));
+        }
         next_file_id = new_wal_id
             .checked_add(1)
             .ok_or_else(|| StrataError::Internal("file ID space exhausted".to_string()))?;
@@ -381,6 +421,7 @@ impl LsmEngine {
             plan_full_compaction_bottom_pass(&vs, &self.inner.options)
         };
         if let Some(task) = bottom_task {
+            self.inner.check_usable()?;
             self.inner.run_compaction_task_locked(&task)?;
         }
         Ok(())
@@ -419,7 +460,8 @@ impl LsmEngine {
             .collect()
     }
 
-    /// Returns a point-in-time snapshot of engine statistics without panicking on poisoned locks.
+    /// Returns a point-in-time snapshot of engine statistics (recovers from a
+    /// poisoned engine state lock; leaf locks in `SkipList`/`BlockCache` remain fail-fast).
     pub fn stats(&self) -> LsmStats {
         let st = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
         let level_file_counts = st.levels.iter().map(Vec::len).collect();
@@ -468,6 +510,9 @@ impl LsmEngine {
                     "background compaction thread panicked".to_string(),
                 ));
             }
+        }
+        if first_err.is_none() && self.inner.bg_failed.load(Ordering::Acquire) {
+            first_err = Some(self.inner.format_latched_error());
         }
 
         // Level 1: sync and drop active WAL writer.
@@ -583,10 +628,11 @@ impl StorageEngine for LsmEngine {
                 st.active_memtable.mem.is_empty()
             };
             if !active_empty {
-                self.inner.rotate_wal_and_freeze_locked(&mut ws, None)?;
+                self.inner.rotate_wal_and_freeze_locked(&mut ws)?;
             }
         }
         let _compact_guard = self.inner.lock_compaction()?;
+        self.inner.check_usable()?;
         self.inner.flush_immutables_locked()?;
         Ok(())
     }
@@ -629,20 +675,36 @@ impl LsmEngineInner {
             .map_err(|_| StrataError::Internal("bg_mutex lock poisoned".to_string()))
     }
 
+    fn latch_fatal_error(&self, err: &StrataError) {
+        if let Ok(mut slot) = self.bg_error.lock() {
+            if slot.is_none() {
+                *slot = Some(err.to_string());
+            }
+        }
+        self.bg_failed.store(true, Ordering::Release);
+        if let Ok(mut bg) = self.bg_mutex.lock() {
+            bg.stop = true;
+            self.stall_cond.notify_all();
+            self.bg_cond.notify_all();
+        }
+    }
+
+    fn format_latched_error(&self) -> StrataError {
+        let msg = self
+            .bg_error
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| "unknown flush/compaction error".to_string());
+        StrataError::Io(format!("flush/compaction failed: {msg}"))
+    }
+
     fn check_usable(&self) -> Result<()> {
         if self.closed.load(Ordering::Acquire) {
             return Err(StrataError::Internal("engine is closed".to_string()));
         }
         if self.bg_failed.load(Ordering::Acquire) {
-            let msg = self
-                .bg_error
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .unwrap_or_else(|| "unknown background compaction error".to_string());
-            return Err(StrataError::Io(format!(
-                "background compaction failed: {msg}"
-            )));
+            return Err(self.format_latched_error());
         }
         Ok(())
     }
@@ -711,6 +773,7 @@ impl LsmEngineInner {
                     }
                 } else {
                     let _compact_guard = self.lock_compaction()?;
+                    self.check_usable()?;
                     self.flush_immutables_locked()?;
                 }
                 continue;
@@ -747,12 +810,24 @@ impl LsmEngineInner {
                 KeyKind::Delete => active_mem.delete(record.key, seq),
             }
 
-            let should_freeze = active_mem.approx_bytes() >= self.options.memtable_size_bytes;
-            if should_freeze {
-                self.rotate_wal_and_freeze_locked(&mut ws, Some(next_seq))?;
-            } else {
+            // Publish next_seq unconditionally before best-effort rotation so a
+            // deferred rotation error (e.g., file_id == u64::MAX) can never cause
+            // SequenceNumber reuse on the next write.
+            {
                 let mut st = self.lock_state_write()?;
                 st.next_seq = next_seq;
+            }
+
+            let should_freeze = active_mem.approx_bytes() >= self.options.memtable_size_bytes;
+            if should_freeze {
+                if let Err(err) = self.rotate_wal_and_freeze_locked(&mut ws) {
+                    if matches!(err, StrataError::Internal(ref msg) if msg.contains("poisoned")) {
+                        return Err(err);
+                    }
+                    // Write is already durable in the active WAL and visible in
+                    // active_mem; defer non-poison rotation errors so the next write
+                    // or explicit flush() retries rotation.
+                }
             }
             return Ok(());
         }
@@ -762,16 +837,9 @@ impl LsmEngineInner {
     ///
     /// Caller MUST hold `write_lock` (Level 1). Creates the new WAL file strictly
     /// OUTSIDE `state.write()` (M1 advisory #3).
-    fn rotate_wal_and_freeze_locked(
-        &self,
-        ws: &mut WriteState,
-        publish_next_seq: Option<SequenceNumber>,
-    ) -> Result<()> {
+    fn rotate_wal_and_freeze_locked(&self, ws: &mut WriteState) -> Result<()> {
         let (new_wal_id, new_rng_seed) = {
             let mut st = self.lock_state_write()?;
-            if let Some(seq) = publish_next_seq {
-                st.next_seq = seq;
-            }
             let id = st.next_file_id;
             st.next_file_id = id
                 .checked_add(1)
@@ -814,6 +882,13 @@ impl LsmEngineInner {
     ///
     /// Caller MUST hold `compaction_lock` (Level 2).
     fn flush_immutables_locked(&self) -> Result<bool> {
+        self.flush_immutables_locked_with(&sync_dir)
+    }
+
+    fn flush_immutables_locked_with(
+        &self,
+        post_commit_sync: &dyn Fn(&Path) -> Result<()>,
+    ) -> Result<bool> {
         let (to_flush, prev_manifest_id, prev_manifest_next_seq, prev_manifest_min_wal_id) = {
             let st = self.lock_state_read()?;
             if st.immutables.is_empty() {
@@ -909,17 +984,32 @@ impl LsmEngineInner {
             (vs, new_next_seq, new_min_wal, dirty)
         };
 
-        let new_manifest_id = if needs_manifest_commit {
-            match Manifest::commit_snapshot(&self.dir, &mut candidate, Some(prev_manifest_id)) {
-                Ok(id) => id,
-                Err(err) => {
+        let (new_manifest_id, post_commit_err) = if needs_manifest_commit {
+            match Manifest::commit_snapshot_with_sync(
+                &self.dir,
+                &mut candidate,
+                Some(prev_manifest_id),
+                post_commit_sync,
+            ) {
+                Ok(id) => (id, None),
+                Err(ManifestCommitError::PreCommit(err)) => {
                     drop(new_level_files);
                     remove_files_best_effort(&self.dir, &created_paths);
                     return Err(err);
                 }
+                Err(ManifestCommitError::PostCommitSync {
+                    manifest_id,
+                    next_file_id,
+                    error,
+                }) => {
+                    // CURRENT rename already succeeded: keep created_paths, install
+                    // new in-memory state, skip obsolete WAL removal, and latch fatal error.
+                    candidate.next_file_id = next_file_id;
+                    (manifest_id, Some(error))
+                }
             }
         } else {
-            prev_manifest_id
+            (prev_manifest_id, None)
         };
 
         let did_write_sst = !new_level_files.is_empty();
@@ -930,6 +1020,8 @@ impl LsmEngineInner {
             }
             st.levels[0].extend(new_level_files);
             sort_l0_files(&mut st.levels[0]);
+            #[cfg(debug_assertions)]
+            debug_assert_levels_sorted(&st.levels);
             st.manifest_id = new_manifest_id;
             st.manifest_next_seq = new_manifest_next_seq;
             st.manifest_min_wal_id = new_min_wal_id;
@@ -937,17 +1029,15 @@ impl LsmEngineInner {
             if did_write_sst {
                 st.flushes_completed = st.flushes_completed.saturating_add(1);
             }
-            let should_compact = st
-                .to_version_state(self.options.max_levels)
-                .ok()
-                .and_then(|vs| pick_compaction(&vs, &self.options))
-                .is_some();
+            let should_compact = post_commit_err.is_none() && st.needs_compaction(&self.options);
 
             // Level 3 -> Level 4: never miss stall_cond or bg_cond wakeup.
             if let Ok(mut bg) = self.bg_mutex.lock() {
                 bg.immutable_count = st.immutables.len();
                 bg.pending_flush = !st.immutables.is_empty();
-                if should_compact {
+                if post_commit_err.is_some() {
+                    bg.stop = true;
+                } else if should_compact {
                     bg.pending_compaction = true;
                     self.bg_cond.notify_one();
                 }
@@ -955,7 +1045,12 @@ impl LsmEngineInner {
             }
         }
 
-        // Delete WAL segments strictly older than new_min_wal_id after Manifest commit.
+        if let Some(err) = post_commit_err {
+            self.latch_fatal_error(&err);
+            return Err(err);
+        }
+
+        // Delete WAL segments strictly older than new_min_wal_id after durable Manifest commit.
         remove_obsolete_wals(&self.dir, new_min_wal_id);
         Ok(did_write_sst)
     }
@@ -965,6 +1060,14 @@ impl LsmEngineInner {
     ///
     /// Caller MUST hold `compaction_lock` (Level 2).
     fn run_compaction_task_locked(&self, task: &CompactionTask) -> Result<()> {
+        self.run_compaction_task_locked_with(task, &sync_dir)
+    }
+
+    fn run_compaction_task_locked_with(
+        &self,
+        task: &CompactionTask,
+        post_commit_sync: &dyn Fn(&Path) -> Result<()>,
+    ) -> Result<()> {
         let (input_readers, output_readers, deeper_levels, prev_manifest_id) = {
             let st = self.lock_state_read()?;
             let in_readers = find_readers(&st.levels[task.input_level], &task.input_files)?;
@@ -1002,13 +1105,15 @@ impl LsmEngineInner {
         };
 
         // Open new readers (reopen on trivial move so reader.level() matches output_level).
+        let out_level_u32 = u32::try_from(output.output_level)
+            .map_err(|_| StrataError::Internal("output level exceeds u32::MAX".to_string()))?;
         let mut new_level_files: Vec<LevelFile> = Vec::with_capacity(output.new_ssts.len());
         let open_res: Result<()> = (|| {
             for meta in &output.new_ssts {
                 let reader = Arc::new(SstReader::open(
                     self.dir.join(sst_file_name(meta.file_id)),
                     meta.file_id,
-                    output.output_level as u32,
+                    out_level_u32,
                     Some(Arc::clone(&self.cache)),
                 )?);
                 new_level_files.push(LevelFile {
@@ -1028,22 +1133,36 @@ impl LsmEngineInner {
         let mut candidate = {
             let st = self.lock_state_read()?;
             let mut vs = st.to_version_state(self.options.max_levels)?;
-            for edit in output.into_version_edits() {
+            for edit in output.into_version_edits()? {
                 vs.apply_edit(edit)?;
             }
             vs.apply_edit(VersionEdit::SetNextFileId(st.next_file_id))?;
             vs
         };
 
-        let new_manifest_id =
-            match Manifest::commit_snapshot(&self.dir, &mut candidate, Some(prev_manifest_id)) {
-                Ok(id) => id,
-                Err(err) => {
-                    drop(new_level_files);
-                    remove_files_best_effort(&self.dir, &created_paths);
-                    return Err(err);
-                }
-            };
+        let (new_manifest_id, post_commit_err) = match Manifest::commit_snapshot_with_sync(
+            &self.dir,
+            &mut candidate,
+            Some(prev_manifest_id),
+            post_commit_sync,
+        ) {
+            Ok(id) => (id, None),
+            Err(ManifestCommitError::PreCommit(err)) => {
+                drop(new_level_files);
+                remove_files_best_effort(&self.dir, &created_paths);
+                return Err(err);
+            }
+            Err(ManifestCommitError::PostCommitSync {
+                manifest_id,
+                next_file_id,
+                error,
+            }) => {
+                // CURRENT rename already succeeded: keep both created_paths and retired
+                // SSTs intact on disk, install the new in-memory state, and latch fatal error.
+                candidate.next_file_id = next_file_id;
+                (manifest_id, Some(error))
+            }
+        };
 
         // Swap in-memory level vectors and collect retired handles.
         let removed_in: HashSet<u64> = output.removed_input_files.iter().copied().collect();
@@ -1057,6 +1176,8 @@ impl LsmEngineInner {
                 &mut retired,
             );
             if output.output_level != output.input_level {
+                #[cfg(debug_assertions)]
+                debug_assert_level_sorted(output.input_level, &st.levels[output.input_level]);
                 extract_matching(
                     &mut st.levels[output.output_level],
                     &removed_out,
@@ -1069,12 +1190,24 @@ impl LsmEngineInner {
             } else {
                 sort_non_l0_files(&mut st.levels[output.output_level]);
             }
+            #[cfg(debug_assertions)]
+            debug_assert_levels_sorted(&st.levels);
             st.manifest_id = new_manifest_id;
             st.next_file_id = st.next_file_id.max(candidate.next_file_id);
             st.compactions_completed = st.compactions_completed.saturating_add(1);
         }
 
+        if let Some(err) = post_commit_err {
+            drop(retired);
+            self.latch_fatal_error(&err);
+            return Err(err);
+        }
+
         // M2 advisory #6: invalidate cache -> drop retired readers -> unlink obsolete SSTs.
+        // Note: a concurrent reader holding a pre-swap SuperVersion Arc<SstReader> may
+        // transiently re-insert a retired block into BlockCache after invalidate_file;
+        // this is bounded by block_cache_bytes and cannot serve stale reads because
+        // file_id is strictly monotonic and never reused.
         if !output.is_trivial_move {
             for r in &retired {
                 self.cache.invalidate_file(r.meta.file_id);
@@ -1140,15 +1273,7 @@ fn bg_loop(inner: Arc<LsmEngineInner>) {
         })();
 
         if let Err(err) = result {
-            if let Ok(mut slot) = inner.bg_error.lock() {
-                *slot = Some(err.to_string());
-            }
-            inner.bg_failed.store(true, Ordering::Release);
-            if let Ok(mut bg) = inner.bg_mutex.lock() {
-                bg.stop = true;
-                inner.stall_cond.notify_all();
-                inner.bg_cond.notify_all();
-            }
+            inner.latch_fatal_error(&err);
             break;
         }
     }
@@ -1172,6 +1297,36 @@ fn sort_non_l0_files(files: &mut [LevelFile]) {
     });
 }
 
+#[cfg(debug_assertions)]
+fn debug_assert_level_sorted(level_idx: usize, files: &[LevelFile]) {
+    if level_idx == 0 {
+        for w in files.windows(2) {
+            debug_assert!(
+                (w[0].meta.max_seq, w[0].meta.file_id) > (w[1].meta.max_seq, w[1].meta.file_id),
+                "L0 not strictly sorted DESC by (max_seq, file_id): ({}, {}) vs ({}, {})",
+                w[0].meta.max_seq,
+                w[0].meta.file_id,
+                w[1].meta.max_seq,
+                w[1].meta.file_id
+            );
+        }
+    } else {
+        for w in files.windows(2) {
+            debug_assert!(
+                w[0].meta.max_user_key < w[1].meta.min_user_key,
+                "L{level_idx} not strictly ascending and non-overlapping"
+            );
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn debug_assert_levels_sorted(levels: &[Vec<LevelFile>]) {
+    for (level_idx, files) in levels.iter().enumerate() {
+        debug_assert_level_sorted(level_idx, files);
+    }
+}
+
 fn find_readers(level: &[LevelFile], metas: &[SstMeta]) -> Result<Vec<Arc<SstReader>>> {
     let mut readers = Vec::with_capacity(metas.len());
     for meta in metas {
@@ -1189,17 +1344,23 @@ fn find_readers(level: &[LevelFile], metas: &[SstMeta]) -> Result<Vec<Arc<SstRea
     Ok(readers)
 }
 
+/// Removes all entries whose `file_id` is in `remove_ids`, appending them to `out`
+/// while preserving the exact relative order of all remaining entries in `level`.
 fn extract_matching(
     level: &mut Vec<LevelFile>,
     remove_ids: &HashSet<u64>,
     out: &mut Vec<LevelFile>,
 ) {
-    let mut idx = 0;
-    while idx < level.len() {
-        if remove_ids.contains(&level[idx].meta.file_id) {
-            out.push(level.swap_remove(idx));
+    if level.is_empty() || remove_ids.is_empty() {
+        return;
+    }
+    let old = std::mem::take(level);
+    level.reserve(old.len().saturating_sub(remove_ids.len()));
+    for item in old {
+        if remove_ids.contains(&item.meta.file_id) {
+            out.push(item);
         } else {
-            idx += 1;
+            level.push(item);
         }
     }
 }
@@ -1224,6 +1385,12 @@ fn remove_obsolete_wals(dir: &Path, min_wal_id: u64) {
     };
     let mut removed_any = false;
     for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
         let os_name = entry.file_name();
         let Some(name) = os_name.to_str() else {
             continue;
@@ -1581,17 +1748,23 @@ mod tests {
         let dir = TempDir::new("wal_broken");
         let engine = LsmEngine::open_with_options(dir.path(), small_opts(false))?;
         engine.put(b"ok".to_vec(), b"1".to_vec())?;
+        let seq_before = engine.stats().next_seq;
 
-        // Simulate a latched WAL write failure.
+        // Drop the active WAL writer WITHOUT setting wal_broken so put() exercises
+        // the real append_res = Err(...) latching path.
         {
             let mut ws = engine.inner.lock_write()?;
             let _ = ws.wal_writer.take();
-            ws.wal_broken = true;
         }
         assert!(matches!(
             engine.put(b"bad".to_vec(), b"2".to_vec()),
             Err(StrataError::Io(_))
         ));
+        {
+            let ws = engine.inner.lock_write()?;
+            assert!(ws.wal_broken);
+        }
+        assert_eq!(engine.stats().next_seq, seq_before);
         assert!(matches!(engine.delete(b"ok"), Err(StrataError::Io(_))));
         assert!(matches!(engine.flush(), Err(StrataError::Io(_))));
         assert_eq!(engine.get(b"ok")?, Some(b"1".to_vec()));
@@ -1621,7 +1794,7 @@ mod tests {
                         let _ = e.scan(b"t0", b"t9")?;
                     }
                     if i % 40 == 0 {
-                        let _ = e.flush();
+                        e.flush()?;
                     }
                 }
                 Ok(())
@@ -1730,6 +1903,308 @@ mod tests {
                 "FD leak detected after cycle {cycle}"
             );
         }
+        Ok(())
+    }
+
+    fn run_one_picked_compaction(engine: &LsmEngine) -> Result<()> {
+        let _guard = engine.inner.lock_compaction()?;
+        let task = {
+            let st = engine.inner.lock_state_read()?;
+            let vs = st.to_version_state(engine.inner.options.max_levels)?;
+            pick_compaction(&vs, &engine.inner.options).expect("expected compaction task")
+        };
+        engine.inner.run_compaction_task_locked(&task)
+    }
+
+    #[test]
+    fn partial_l0_compaction_preserves_newest_first_order_non_adjacent() -> Result<()> {
+        let dir = TempDir::new("partial_l0_order");
+        let opts = LsmOptions {
+            memtable_size_bytes: 64 * 1024,
+            l0_compaction_trigger: 5,
+            max_levels: 4,
+            enable_background_compaction: false,
+            ..LsmOptions::default()
+        };
+        let engine = LsmEngine::open_with_options(dir.path(), opts)?;
+
+        // Flush 5 single-key SSTs: F1(m=m1), F2(x=old), F3(m=m2), F4(x=new), F5(m=m3).
+        let flushes = [
+            (b"m".as_slice(), b"m1".as_slice()),
+            (b"x".as_slice(), b"old".as_slice()),
+            (b"m".as_slice(), b"m2".as_slice()),
+            (b"x".as_slice(), b"new".as_slice()),
+            (b"m".as_slice(), b"m3".as_slice()),
+        ];
+        for (k, v) in flushes {
+            engine.put(k.to_vec(), v.to_vec())?;
+            engine.flush()?;
+        }
+
+        // Initial L0 order is newest-first: [F5, F4, F3, F2, F1].
+        let (f4_id, f2_id) = {
+            let st = engine.inner.lock_state_read()?;
+            assert_eq!(st.levels[0].len(), 5);
+            (st.levels[0][1].meta.file_id, st.levels[0][3].meta.file_id)
+        };
+
+        // Transitive overlap from F1 pulls {F5, F3, F1}, leaving non-adjacent [F4, F2].
+        run_one_picked_compaction(&engine)?;
+
+        let l0_ids: Vec<u64> = {
+            let st = engine.inner.lock_state_read()?;
+            st.levels[0].iter().map(|f| f.meta.file_id).collect()
+        };
+        assert_eq!(l0_ids, vec![f4_id, f2_id]);
+        let stats = engine.stats();
+        assert_eq!(stats.level_file_counts[0], 2);
+        assert_eq!(stats.level_file_counts[1], 1);
+        assert_eq!(engine.get(b"x")?, Some(b"new".to_vec()));
+        let all = engine.scan_all()?;
+        for (k, v) in &all {
+            assert_eq!(engine.get(k)?, Some(v.clone()));
+        }
+        engine.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn partial_l1_compaction_removing_index_zero_preserves_order_and_get() -> Result<()> {
+        let dir = TempDir::new("partial_l1_order");
+        let opts = LsmOptions {
+            memtable_size_bytes: 64 * 1024,
+            block_cache_bytes: 0,
+            l0_compaction_trigger: 1,
+            l1_max_bytes: 1,
+            max_levels: 4,
+            enable_background_compaction: false,
+            ..LsmOptions::default()
+        };
+        let engine = LsmEngine::open_with_options(dir.path(), opts)?;
+
+        // Build 3 disjoint L1 SSTs: A(a, b), B(m, n), C(z).
+        engine.put(b"a".to_vec(), b"va".to_vec())?;
+        engine.put(b"b".to_vec(), b"vb".to_vec())?;
+        engine.flush()?;
+        run_one_picked_compaction(&engine)?;
+
+        engine.put(b"m".to_vec(), b"vm".to_vec())?;
+        engine.put(b"n".to_vec(), b"vn".to_vec())?;
+        engine.flush()?;
+        run_one_picked_compaction(&engine)?;
+
+        engine.put(b"z".to_vec(), b"vz".to_vec())?;
+        engine.flush()?;
+        run_one_picked_compaction(&engine)?;
+
+        let (b_id, c_id) = {
+            let st = engine.inner.lock_state_read()?;
+            assert_eq!(st.levels[1].len(), 3);
+            (st.levels[1][1].meta.file_id, st.levels[1][2].meta.file_id)
+        };
+
+        // Trivial move removes index 0 (A) from L1 -> remaining must stay [B, C].
+        run_one_picked_compaction(&engine)?;
+
+        let l1_ids: Vec<u64> = {
+            let st = engine.inner.lock_state_read()?;
+            st.levels[1].iter().map(|f| f.meta.file_id).collect()
+        };
+        assert_eq!(l1_ids, vec![b_id, c_id]);
+        assert_eq!(engine.stats().level_file_counts, vec![0, 2, 1, 0]);
+        for (k, v) in [
+            (b"a".as_slice(), b"va".as_slice()),
+            (b"b".as_slice(), b"vb".as_slice()),
+            (b"m".as_slice(), b"vm".as_slice()),
+            (b"n".as_slice(), b"vn".as_slice()),
+            (b"z".as_slice(), b"vz".as_slice()),
+        ] {
+            assert_eq!(engine.get(k)?, Some(v.to_vec()));
+        }
+        let all = engine.scan_all()?;
+        for (k, v) in &all {
+            assert_eq!(engine.get(k)?, Some(v.clone()));
+        }
+        engine.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn partial_l2_compaction_prevents_permanent_zombie_key_across_reopen() -> Result<()> {
+        let dir = TempDir::new("partial_l2_zombie");
+        let opts = LsmOptions {
+            memtable_size_bytes: 64 * 1024,
+            block_cache_bytes: 0,
+            l0_compaction_trigger: 1,
+            l1_max_bytes: 1,
+            level_size_multiplier: 2,
+            max_levels: 5,
+            enable_background_compaction: false,
+            ..LsmOptions::default()
+        };
+        let engine = LsmEngine::open_with_options(dir.path(), opts.clone())?;
+        let val = vec![b'V'; 128];
+
+        // Build 3 equal-sized L1 SSTs: A(a), B(m), C(z).
+        for k in [b"a".as_slice(), b"m".as_slice(), b"z".as_slice()] {
+            engine.put(k.to_vec(), val.clone())?;
+            engine.flush()?;
+            run_one_picked_compaction(&engine)?;
+        }
+
+        // 4 steps: L1->L2(A), L1->L2(B), L1->L2(C) (ties stay at L1), then L2->L3(A) (removes index 0).
+        for _ in 0..4 {
+            run_one_picked_compaction(&engine)?;
+        }
+        assert_eq!(engine.stats().level_file_counts, vec![0, 0, 2, 1, 0]);
+
+        // Delete "m" and compact L0->L1; overlaps_deeper_level MUST find B(m) in L2.
+        engine.delete(b"m")?;
+        engine.flush()?;
+        run_one_picked_compaction(&engine)?;
+
+        assert_eq!(engine.get(b"m")?, None);
+        assert!(!engine.scan_all()?.iter().any(|(k, _)| k == b"m"));
+        engine.close()?;
+
+        let reopened = LsmEngine::open_with_options(dir.path(), opts)?;
+        assert_eq!(reopened.get(b"m")?, None);
+        assert_eq!(reopened.get(b"a")?, Some(val.clone()));
+        assert_eq!(reopened.get(b"z")?, Some(val));
+        reopened.compact()?;
+        assert_eq!(reopened.get(b"m")?, None);
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn flush_post_commit_sync_dir_failure_preserves_sst_wal_manifest_and_latches() -> Result<()> {
+        use crate::manifest::manifest_file_name;
+
+        let dir = TempDir::new("flush_post_sync");
+        let opts = LsmOptions {
+            memtable_size_bytes: 64 * 1024,
+            enable_background_compaction: false,
+            ..LsmOptions::default()
+        };
+        let engine = LsmEngine::open_with_options(dir.path(), opts.clone())?;
+        engine.put(b"k".to_vec(), b"v".to_vec())?;
+
+        let (prev_manifest_id, old_wal_id) = {
+            let st = engine.inner.lock_state_read()?;
+            (st.manifest_id, st.active_memtable.min_wal_id)
+        };
+        {
+            let mut ws = engine.inner.lock_write()?;
+            engine.inner.rotate_wal_and_freeze_locked(&mut ws)?;
+        }
+
+        let flush_res = {
+            let _guard = engine.inner.lock_compaction()?;
+            engine.inner.flush_immutables_locked_with(&|_| {
+                Err(StrataError::Io("injected post-commit sync_dir".to_string()))
+            })
+        };
+        assert!(matches!(flush_res, Err(StrataError::Io(_))));
+
+        let new_sst_id = {
+            let st = engine.inner.lock_state_read()?;
+            assert_eq!(st.levels[0].len(), 1);
+            st.levels[0][0].meta.file_id
+        };
+        assert!(dir.path().join(sst_file_name(new_sst_id)).exists());
+        assert!(dir.path().join(wal_file_name(old_wal_id)).exists());
+        assert!(dir
+            .path()
+            .join(manifest_file_name(prev_manifest_id))
+            .exists());
+        assert_eq!(engine.get(b"k")?, Some(b"v".to_vec()));
+        assert!(engine.put(b"k2".to_vec(), b"v2".to_vec()).is_err());
+        assert!(engine.flush().is_err());
+        assert!(engine.compact().is_err());
+        assert!(engine.close().is_err());
+
+        let reopened = LsmEngine::open_with_options(dir.path(), opts)?;
+        assert_eq!(reopened.get(b"k")?, Some(b"v".to_vec()));
+        assert_eq!(reopened.get(b"k2")?, None);
+        reopened.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_post_commit_sync_dir_failure_preserves_new_and_retired_ssts_and_latches(
+    ) -> Result<()> {
+        use crate::manifest::manifest_file_name;
+
+        let dir = TempDir::new("compact_post_sync");
+        let opts = LsmOptions {
+            memtable_size_bytes: 64 * 1024,
+            l0_compaction_trigger: 2,
+            max_levels: 4,
+            enable_background_compaction: false,
+            ..LsmOptions::default()
+        };
+        let engine = LsmEngine::open_with_options(dir.path(), opts.clone())?;
+        engine.put(b"k1".to_vec(), b"v1".to_vec())?;
+        engine.put(b"k2".to_vec(), b"v2".to_vec())?;
+        engine.flush()?;
+        engine.put(b"k1".to_vec(), b"v1-new".to_vec())?;
+        engine.put(b"k3".to_vec(), b"v3".to_vec())?;
+        engine.flush()?;
+
+        let (prev_manifest_id, retired_ids, task) = {
+            let st = engine.inner.lock_state_read()?;
+            let retired: Vec<u64> = st.levels[0].iter().map(|f| f.meta.file_id).collect();
+            let vs = st.to_version_state(engine.inner.options.max_levels)?;
+            let task = pick_compaction(&vs, &engine.inner.options).expect("L0 task");
+            (st.manifest_id, retired, task)
+        };
+        assert_eq!(retired_ids.len(), 2);
+
+        let compact_res = {
+            let _guard = engine.inner.lock_compaction()?;
+            engine.inner.run_compaction_task_locked_with(&task, &|_| {
+                Err(StrataError::Io("injected post-commit sync_dir".to_string()))
+            })
+        };
+        assert!(matches!(compact_res, Err(StrataError::Io(_))));
+
+        let new_l1_ids: Vec<u64> = {
+            let st = engine.inner.lock_state_read()?;
+            assert!(st.levels[0].is_empty());
+            assert!(!st.levels[1].is_empty());
+            st.levels[1].iter().map(|f| f.meta.file_id).collect()
+        };
+        for id in new_l1_ids {
+            assert!(
+                dir.path().join(sst_file_name(id)).exists(),
+                "new SST {id} must be preserved"
+            );
+        }
+        for id in retired_ids {
+            assert!(
+                dir.path().join(sst_file_name(id)).exists(),
+                "retired SST {id} must be preserved"
+            );
+        }
+        assert!(dir
+            .path()
+            .join(manifest_file_name(prev_manifest_id))
+            .exists());
+        assert_eq!(engine.get(b"k1")?, Some(b"v1-new".to_vec()));
+        assert_eq!(engine.get(b"k2")?, Some(b"v2".to_vec()));
+        assert_eq!(engine.get(b"k3")?, Some(b"v3".to_vec()));
+        assert!(engine.put(b"k4".to_vec(), b"v4".to_vec()).is_err());
+        assert!(engine.flush().is_err());
+        assert!(engine.compact().is_err());
+        assert!(engine.close().is_err());
+
+        let reopened = LsmEngine::open_with_options(dir.path(), opts)?;
+        assert_eq!(reopened.get(b"k1")?, Some(b"v1-new".to_vec()));
+        assert_eq!(reopened.get(b"k2")?, Some(b"v2".to_vec()));
+        assert_eq!(reopened.get(b"k3")?, Some(b"v3".to_vec()));
+        assert_eq!(reopened.get(b"k4")?, None);
+        reopened.close()?;
         Ok(())
     }
 }

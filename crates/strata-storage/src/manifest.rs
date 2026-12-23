@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use strata_common::{Result, StrataError};
 
-use crate::checksum::crc32c;
+use crate::checksum::{crc32c, crc32c_update};
 use crate::key::MAX_USER_KEY_LEN;
 use crate::sstable::SstMeta;
 use crate::wal::sync_dir;
@@ -13,14 +13,24 @@ use crate::wal::sync_dir;
 /// `u64::from_le_bytes(*b"STRATAMF")`
 pub const MANIFEST_MAGIC: u64 = 0x464D_4154_4152_5453;
 
+/// `u64::from_le_bytes(*b"STRATMFE")` (distinct from `MANIFEST_MAGIC` and `SST_MAGIC`).
+pub const MANIFEST_FOOTER_MAGIC: u64 = 0x4546_4D54_4152_5453;
+
 /// Manifest header format version.
 pub const MANIFEST_FORMAT_VERSION: u32 = 1;
 
 /// Fixed Manifest header size: `magic (8) + version (4)`.
 pub const MANIFEST_HEADER_SIZE: usize = 12;
 
+/// Fixed Manifest snapshot footer size: `record_count (8) + footer_magic (8) + snapshot_crc32c (4)`.
+pub const MANIFEST_FOOTER_SIZE: usize = 20;
+
 /// Fixed per-record frame header size: `payload_len (4) + crc32c (4)`.
 pub const MANIFEST_RECORD_HEADER_SIZE: usize = 8;
+
+const MIN_MANIFEST_FILE_SIZE: u64 = (MANIFEST_HEADER_SIZE + MANIFEST_FOOTER_SIZE) as u64;
+const MIN_MANIFEST_RECORD_FRAME_SIZE: u64 = (MANIFEST_RECORD_HEADER_SIZE + 1) as u64;
+const MIN_MANDATORY_SNAPSHOT_RECORDS: u64 = 3; // SetNextFileId, SetNextSeq, SetMinWalId
 
 /// Maximum valid `VersionEdit` payload size (33 MiB).
 ///
@@ -60,36 +70,41 @@ pub fn manifest_tmp_file_name(id: u64) -> String {
     format!("MANIFEST-{id:06}.tmp")
 }
 
-fn parse_ascii_u64(digits: &str) -> Option<u64> {
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+/// Strictly parses a decimal `u64` that matches Rust's `{:06}` formatting bijectively.
+fn parse_canonical_u64(digits: &str) -> Option<u64> {
+    if digits.len() < 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if digits.len() > 6 && digits.starts_with('0') {
         return None;
     }
     digits.parse::<u64>().ok()
 }
 
-/// Strictly parses a Manifest filename (`MANIFEST-<ascii-digits>`).
+/// Strictly parses a canonical Manifest filename (`MANIFEST-{:06}`).
 pub fn parse_manifest_id(name: &str) -> Option<u64> {
     let digits = name.strip_prefix("MANIFEST-")?;
-    parse_ascii_u64(digits)
+    parse_canonical_u64(digits)
 }
 
-/// Strictly parses an SSTable filename (`<ascii-digits>.sst`).
+/// Strictly parses a canonical SSTable filename (`{:06}.sst`).
 pub fn parse_sst_id(name: &str) -> Option<u64> {
     let digits = name.strip_suffix(".sst")?;
-    parse_ascii_u64(digits)
+    parse_canonical_u64(digits)
 }
 
-/// Strictly parses a WAL segment filename (`<ascii-digits>.wal`).
+/// Strictly parses a canonical WAL segment filename (`{:06}.wal`).
 pub fn parse_wal_id(name: &str) -> Option<u64> {
     let digits = name.strip_suffix(".wal")?;
-    parse_ascii_u64(digits)
+    parse_canonical_u64(digits)
 }
 
 /// Parses and strictly validates the contents of the `CURRENT` pointer file.
 ///
-/// Accepts `"MANIFEST-{id}"` with at most one trailing `'\n'`. Rejects `\r\n`,
-/// double newlines, surrounding whitespace, empty input, path separators, `..`,
-/// oversized payloads, wrong prefixes, non-ASCII digits, and `u64` overflows.
+/// Accepts canonical `"MANIFEST-{:06}"` with `id >= 1` and at most one trailing `'\n'`.
+/// Rejects `\r\n`, double newlines, surrounding whitespace, empty input, path separators,
+/// `..`, oversized payloads, wrong prefixes, non-canonical digits, `id == 0`, and `u64`
+/// overflows.
 pub fn parse_current_contents(raw: &str) -> Result<u64> {
     if raw.len() > MAX_CURRENT_FILE_BYTES {
         return Err(StrataError::Corruption(format!(
@@ -107,9 +122,15 @@ pub fn parse_current_contents(raw: &str) -> Result<u64> {
             "invalid CURRENT file contents: {raw:?}"
         )));
     }
-    parse_manifest_id(trimmed).ok_or_else(|| {
+    let id = parse_manifest_id(trimmed).ok_or_else(|| {
         StrataError::Corruption(format!("invalid manifest pointer in CURRENT: {raw:?}"))
-    })
+    })?;
+    if id == 0 {
+        return Err(StrataError::Corruption(
+            "CURRENT must reference manifest id >= 1".to_string(),
+        ));
+    }
+    Ok(id)
 }
 
 /// Atomic metadata mutation persisted inside a Manifest snapshot.
@@ -361,6 +382,14 @@ impl VersionState {
 
     /// Applies and strictly validates a single [`VersionEdit`].
     pub fn apply_edit(&mut self, edit: VersionEdit) -> Result<()> {
+        self.apply_edit_inner(edit, None)
+    }
+
+    fn apply_edit_inner(
+        &mut self,
+        edit: VersionEdit,
+        file_ids: Option<&mut HashSet<u64>>,
+    ) -> Result<()> {
         match edit {
             VersionEdit::AddFile { level, meta } => {
                 let level_idx = level as usize;
@@ -372,16 +401,27 @@ impl VersionState {
                 }
                 meta.validate()?;
 
-                // Reject duplicate file IDs across ALL levels.
-                for (existing_level, files) in self.levels.iter().enumerate() {
-                    if files.iter().any(|f| f.file_id == meta.file_id) {
-                        return Err(StrataError::Corruption(format!(
-                            "duplicate SSTable file_id {} (already in level {existing_level})",
-                            meta.file_id
-                        )));
-                    }
+                // Reject duplicate file IDs across ALL levels (O(1) when caller passes set).
+                let is_dup = match file_ids.as_deref() {
+                    Some(ids) => ids.contains(&meta.file_id),
+                    None => self
+                        .levels
+                        .iter()
+                        .any(|files| files.iter().any(|f| f.file_id == meta.file_id)),
+                };
+                if is_dup {
+                    let existing_level = self
+                        .levels
+                        .iter()
+                        .position(|files| files.iter().any(|f| f.file_id == meta.file_id))
+                        .unwrap_or(0);
+                    return Err(StrataError::Corruption(format!(
+                        "duplicate SSTable file_id {} (already in level {existing_level})",
+                        meta.file_id
+                    )));
                 }
 
+                let file_id = meta.file_id;
                 if level_idx == 0 {
                     let files = &mut self.levels[0];
                     files.push(meta);
@@ -405,6 +445,9 @@ impl VersionState {
                             .then_with(|| a.file_id.cmp(&b.file_id))
                     });
                 }
+                if let Some(ids) = file_ids {
+                    ids.insert(file_id);
+                }
             }
             VersionEdit::RemoveFile { level, file_id } => {
                 let level_idx = level as usize;
@@ -424,6 +467,9 @@ impl VersionState {
                         ))
                     })?;
                 files.remove(pos);
+                if let Some(ids) = file_ids {
+                    ids.remove(&file_id);
+                }
             }
             VersionEdit::SetNextFileId(v) => {
                 if v < self.next_file_id {
@@ -496,6 +542,140 @@ impl CleanupReport {
     }
 }
 
+/// Error returned by [`Manifest::commit_snapshot`], separating pre-commit
+/// failures from post-commit trailing `sync_dir` failures.
+#[derive(Debug)]
+pub enum ManifestCommitError {
+    /// Failed before `CURRENT.tmp -> CURRENT` rename; uncommitted files may be removed.
+    PreCommit(StrataError),
+    /// `CURRENT.tmp -> CURRENT` rename succeeded (manifest is live on disk and
+    /// `candidate.next_file_id` was advanced to `next_file_id`), but trailing
+    /// `sync_dir` failed. Callers MUST install the new state in memory and
+    /// MUST NOT unlink newly committed SSTs, obsolete SSTs, or obsolete WALs.
+    PostCommitSync {
+        manifest_id: u64,
+        next_file_id: u64,
+        error: StrataError,
+    },
+}
+
+impl ManifestCommitError {
+    /// Unwraps the underlying [`StrataError`].
+    pub fn into_error(self) -> StrataError {
+        match self {
+            Self::PreCommit(err) | Self::PostCommitSync { error: err, .. } => err,
+        }
+    }
+}
+
+impl From<ManifestCommitError> for StrataError {
+    fn from(err: ManifestCommitError) -> Self {
+        err.into_error()
+    }
+}
+
+impl std::fmt::Display for ManifestCommitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PreCommit(err) => write!(f, "manifest pre-commit error: {err}"),
+            Self::PostCommitSync {
+                manifest_id, error, ..
+            } => write!(
+                f,
+                "manifest {manifest_id} committed but post-commit sync_dir failed: {error}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ManifestCommitError {}
+
+fn open_regular_file_checked(path: &Path, label: &str) -> Result<Option<File>> {
+    let pre_meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !pre_meta.is_file() {
+        return Err(StrataError::Corruption(format!(
+            "{label} is not a regular file"
+        )));
+    }
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(StrataError::Corruption(format!(
+            "{label} is not a regular file"
+        )));
+    }
+    Ok(Some(file))
+}
+
+fn validate_version_state_snapshot(
+    candidate: &VersionState,
+    manifest_id: u64,
+    next_file_id_after: u64,
+) -> Result<()> {
+    if candidate.levels.len() < 2 {
+        return Err(StrataError::Internal("max_levels must be >= 2".to_string()));
+    }
+    if candidate.levels.len() - 1 > u32::MAX as usize {
+        return Err(StrataError::Internal(
+            "level index exceeds u32::MAX".to_string(),
+        ));
+    }
+    if manifest_id == 0 || manifest_id >= next_file_id_after {
+        return Err(StrataError::Internal(format!(
+            "invalid manifest id {manifest_id} for next_file_id {next_file_id_after}"
+        )));
+    }
+    if candidate.min_wal_id > next_file_id_after {
+        return Err(StrataError::Internal(format!(
+            "manifest min_wal_id {} exceeds next_file_id {next_file_id_after}",
+            candidate.min_wal_id
+        )));
+    }
+
+    let mut seen_ids = HashSet::new();
+    for (level_idx, files) in candidate.levels.iter().enumerate() {
+        for meta in files {
+            meta.validate()?;
+            if meta.file_id >= next_file_id_after || meta.file_id == manifest_id {
+                return Err(StrataError::Internal(format!(
+                    "live SSTable file_id {} conflicts with manifest id {manifest_id} at level {level_idx}",
+                    meta.file_id
+                )));
+            }
+            if !seen_ids.insert(meta.file_id) {
+                return Err(StrataError::Internal(format!(
+                    "duplicate live SSTable file_id {} at level {level_idx}",
+                    meta.file_id
+                )));
+            }
+        }
+        if level_idx >= 1 && files.len() >= 2 {
+            let mut sorted: Vec<&SstMeta> = files.iter().collect();
+            sorted.sort_by(|a, b| {
+                a.min_user_key
+                    .cmp(&b.min_user_key)
+                    .then_with(|| a.file_id.cmp(&b.file_id))
+            });
+            for pair in sorted.windows(2) {
+                if pair[0].max_user_key >= pair[1].min_user_key {
+                    return Err(StrataError::Internal(format!(
+                        "overlapping SSTable key ranges in level {level_idx}: file {} overlaps file {}",
+                        pair[0].file_id, pair[1].file_id
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Atomic snapshot-based Manifest persistence helper.
 pub struct Manifest;
 
@@ -503,31 +683,25 @@ impl Manifest {
     /// Loads the active Manifest referenced by `CURRENT`.
     ///
     /// - Returns `Ok(None)` **only** when `CURRENT` is absent and no non-`.tmp`
-    ///   `MANIFEST-*`, `*.sst`, or `*.wal` files exist in `dir`.
+    ///   canonical `MANIFEST-{:06}`, `{:06}.sst`, or `{:06}.wal` files exist in `dir`.
     /// - Returns `Err(StrataError::Corruption)` if `CURRENT` is missing alongside
-    ///   existing live database files, or if `CURRENT` or the active Manifest file
-    ///   fails strict validation.
+    ///   existing live database files, if `CURRENT` or the active Manifest is not a
+    ///   regular file (e.g., directory, FIFO, symlink, dangling symlink), or if the
+    ///   active Manifest fails strict header, streaming record, footer, or invariant
+    ///   validation.
     pub fn load(dir: &Path, max_levels: usize) -> Result<Option<(VersionState, u64)>> {
         if max_levels < 2 {
             return Err(StrataError::Internal("max_levels must be >= 2".to_string()));
         }
 
         let current_path = dir.join(CURRENT_FILE_NAME);
-        let current_file = match File::open(&current_path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                check_no_live_files_without_current(dir)?;
-                return Ok(None);
-            }
-            Err(e) => return Err(e.into()),
+        let Some(current_file) = open_regular_file_checked(&current_path, CURRENT_FILE_NAME)?
+        else {
+            check_no_live_files_without_current(dir)?;
+            return Ok(None);
         };
 
         let meta = current_file.metadata()?;
-        if !meta.is_file() {
-            return Err(StrataError::Corruption(
-                "CURRENT is not a regular file".to_string(),
-            ));
-        }
         if meta.len() > MAX_CURRENT_FILE_BYTES as u64 {
             return Err(StrataError::Corruption(format!(
                 "CURRENT file exceeds maximum length: {} > {MAX_CURRENT_FILE_BYTES}",
@@ -549,56 +723,65 @@ impl Manifest {
             .map_err(|_| StrataError::Corruption("CURRENT file is not valid UTF-8".to_string()))?;
         let active_manifest_id = parse_current_contents(raw_str)?;
 
-        let manifest_path = dir.join(manifest_file_name(active_manifest_id));
-        let manifest_bytes = fs::read(&manifest_path).map_err(|e| match e.kind() {
-            ErrorKind::NotFound => StrataError::Corruption(format!(
-                "CURRENT points to missing manifest file {}",
-                manifest_file_name(active_manifest_id)
-            )),
-            _ => StrataError::from(e),
-        })?;
+        let manifest_name = manifest_file_name(active_manifest_id);
+        let manifest_path = dir.join(&manifest_name);
+        let Some(manifest_file) = open_regular_file_checked(&manifest_path, &manifest_name)? else {
+            return Err(StrataError::Corruption(format!(
+                "CURRENT points to missing manifest file {manifest_name}"
+            )));
+        };
 
-        let state = decode_manifest_bytes(&manifest_bytes, max_levels, active_manifest_id)?;
+        let manifest_len = manifest_file.metadata()?.len();
+        let state =
+            decode_manifest_reader(manifest_file, manifest_len, max_levels, active_manifest_id)?;
         Ok(Some((state, active_manifest_id)))
     }
 
     /// Atomically writes a complete Manifest snapshot and updates `CURRENT`.
     ///
     /// Allocates `new_id = max(candidate.next_file_id, active_manifest_id + 1)`,
-    /// writes `MANIFEST-{new_id:06}.tmp` -> `sync_all` -> `rename` -> `sync_dir`,
-    /// then writes `CURRENT.tmp` -> `sync_all` -> `rename` -> `sync_dir` (commit point).
-    /// Best-effort cleans up staging files on pre-commit error and superseded
-    /// `MANIFEST-{old:06}` files after commit.
+    /// validates the full `VersionState`, writes `MANIFEST-{new_id:06}.tmp` ->
+    /// `sync_all` -> `rename` -> `sync_dir`, then writes `CURRENT.tmp` -> `sync_all`
+    /// -> `rename` -> `sync_dir` (commit point). Best-effort cleans up staging files
+    /// on pre-commit error and superseded regular `MANIFEST-{old:06}` files after a
+    /// successful post-commit `sync_dir`.
     pub fn commit_snapshot(
         dir: &Path,
         candidate: &mut VersionState,
         active_manifest_id: Option<u64>,
-    ) -> Result<u64> {
+    ) -> std::result::Result<u64, ManifestCommitError> {
+        Self::commit_snapshot_with_sync(dir, candidate, active_manifest_id, &sync_dir)
+    }
+
+    /// Same as [`Self::commit_snapshot`], injecting `post_commit_sync` strictly at
+    /// the trailing `sync_dir(dir)` call immediately after `CURRENT.tmp -> CURRENT`.
+    pub(crate) fn commit_snapshot_with_sync(
+        dir: &Path,
+        candidate: &mut VersionState,
+        active_manifest_id: Option<u64>,
+        post_commit_sync: &dyn Fn(&Path) -> Result<()>,
+    ) -> std::result::Result<u64, ManifestCommitError> {
         let min_manifest_id = match active_manifest_id {
             Some(id) => id.checked_add(1).ok_or_else(|| {
-                StrataError::Internal("manifest file ID space exhausted".to_string())
+                ManifestCommitError::PreCommit(StrataError::Internal(
+                    "manifest file ID space exhausted".to_string(),
+                ))
             })?,
             None => 1,
         };
         let new_id = candidate.next_file_id.max(min_manifest_id);
-        let next_file_id_after = new_id
-            .checked_add(1)
-            .ok_or_else(|| StrataError::Internal("file ID space exhausted".to_string()))?;
+        let next_file_id_after = new_id.checked_add(1).ok_or_else(|| {
+            ManifestCommitError::PreCommit(StrataError::Internal(
+                "file ID space exhausted".to_string(),
+            ))
+        })?;
 
-        // Validate candidate invariants before touching disk.
-        for (level_idx, files) in candidate.levels.iter().enumerate() {
-            for meta in files {
-                meta.validate()?;
-                if meta.file_id >= next_file_id_after || meta.file_id == new_id {
-                    return Err(StrataError::Internal(format!(
-                        "live SSTable file_id {} conflicts with manifest id {new_id} at level {level_idx}",
-                        meta.file_id
-                    )));
-                }
-            }
-        }
+        // Validate full candidate invariants before touching disk.
+        validate_version_state_snapshot(candidate, new_id, next_file_id_after)
+            .map_err(ManifestCommitError::PreCommit)?;
 
-        let buf = encode_manifest_snapshot(candidate, next_file_id_after)?;
+        let buf = encode_manifest_snapshot(candidate, next_file_id_after)
+            .map_err(ManifestCommitError::PreCommit)?;
 
         let manifest_tmp = dir.join(manifest_tmp_file_name(new_id));
         let manifest_final = dir.join(manifest_file_name(new_id));
@@ -625,7 +808,7 @@ impl Manifest {
                 let _ = fs::remove_file(&manifest_final);
                 let _ = sync_dir(dir);
             }
-            return Err(err);
+            return Err(ManifestCommitError::PreCommit(err));
         }
 
         // Commit point: atomic rename of CURRENT.tmp -> CURRENT.
@@ -633,16 +816,23 @@ impl Manifest {
             let _ = fs::remove_file(&current_tmp);
             let _ = fs::remove_file(&manifest_final);
             let _ = sync_dir(dir);
-            return Err(err.into());
+            return Err(ManifestCommitError::PreCommit(err.into()));
         }
 
-        // Commit has succeeded: update in-memory watermark before trailing fsync/cleanup.
+        // Commit has succeeded: advance in-memory watermark before trailing fsync.
         candidate.next_file_id = next_file_id_after;
 
-        // Ensure CURRENT rename is durable.
-        sync_dir(dir)?;
+        // Ensure CURRENT rename is durable; skip superseded manifest cleanup on error
+        // in case power loss reverts CURRENT to the previous manifest.
+        if let Err(error) = post_commit_sync(dir) {
+            return Err(ManifestCommitError::PostCommitSync {
+                manifest_id: new_id,
+                next_file_id: next_file_id_after,
+                error,
+            });
+        }
 
-        // Post-commit best-effort cleanup of superseded MANIFEST-* files.
+        // Post-commit best-effort cleanup of superseded regular MANIFEST-* files.
         if let Ok(entries) = fs::read_dir(dir) {
             let mut removed_any = false;
             for entry in entries.flatten() {
@@ -650,6 +840,12 @@ impl Manifest {
                 let Some(name) = os_name.to_str() else {
                     continue;
                 };
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if !file_type.is_file() {
+                    continue;
+                }
                 if let Some(id) = parse_manifest_id(name) {
                     if id != new_id && fs::remove_file(entry.path()).is_ok() {
                         removed_any = true;
@@ -699,13 +895,17 @@ fn write_and_sync_file(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn encode_manifest_snapshot(state: &VersionState, next_file_id: u64) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(MANIFEST_HEADER_SIZE + 64);
+    let mut out = Vec::with_capacity(MANIFEST_HEADER_SIZE + 64 + MANIFEST_FOOTER_SIZE);
     out.extend_from_slice(&MANIFEST_MAGIC.to_le_bytes());
     out.extend_from_slice(&MANIFEST_FORMAT_VERSION.to_le_bytes());
 
+    let mut record_count = 0u64;
     VersionEdit::SetNextFileId(next_file_id).encode_frame_into(&mut out)?;
+    record_count += 1;
     VersionEdit::SetNextSeq(state.next_seq).encode_frame_into(&mut out)?;
+    record_count += 1;
     VersionEdit::SetMinWalId(state.min_wal_id).encode_frame_into(&mut out)?;
+    record_count += 1;
 
     for (level_idx, files) in state.levels.iter().enumerate() {
         let level = u32::try_from(level_idx)
@@ -716,28 +916,63 @@ fn encode_manifest_snapshot(state: &VersionState, next_file_id: u64) -> Result<V
                 meta: meta.clone(),
             }
             .encode_frame_into(&mut out)?;
+            record_count = record_count.checked_add(1).ok_or_else(|| {
+                StrataError::Internal("manifest record_count overflow".to_string())
+            })?;
         }
     }
+
+    out.extend_from_slice(&record_count.to_le_bytes());
+    out.extend_from_slice(&MANIFEST_FOOTER_MAGIC.to_le_bytes());
+    let snapshot_crc = crc32c(&out);
+    out.extend_from_slice(&snapshot_crc.to_le_bytes());
 
     Ok(out)
 }
 
-fn decode_manifest_bytes(
-    bytes: &[u8],
+fn parse_manifest_footer(bytes: &[u8; MANIFEST_FOOTER_SIZE]) -> (u64, u64, u32) {
+    let record_count = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let magic = u64::from_le_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ]);
+    let snapshot_crc = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    (record_count, magic, snapshot_crc)
+}
+
+fn read_exact_or_corruption<R: Read>(reader: &mut R, buf: &mut [u8], label: &str) -> Result<()> {
+    reader.read_exact(buf).map_err(|e| match e.kind() {
+        ErrorKind::UnexpectedEof => StrataError::Corruption(format!("truncated manifest {label}")),
+        _ => StrataError::from(e),
+    })
+}
+
+fn decode_manifest_reader<R: Read + Seek>(
+    mut raw_reader: R,
+    file_len: u64,
     max_levels: usize,
     active_manifest_id: u64,
 ) -> Result<VersionState> {
-    if bytes.len() < MANIFEST_HEADER_SIZE {
+    if active_manifest_id == 0 {
+        return Err(StrataError::Corruption(
+            "active manifest id must be >= 1".to_string(),
+        ));
+    }
+    if file_len < MIN_MANIFEST_FILE_SIZE {
         return Err(StrataError::Corruption(format!(
-            "truncated manifest header: {} < {MANIFEST_HEADER_SIZE}",
-            bytes.len()
+            "truncated manifest file: {file_len} < {MIN_MANIFEST_FILE_SIZE}"
         )));
     }
 
+    raw_reader.seek(SeekFrom::Start(0))?;
+    let mut header = [0u8; MANIFEST_HEADER_SIZE];
+    read_exact_or_corruption(&mut raw_reader, &mut header, "header")?;
+
     let magic = u64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        header[0], header[1], header[2], header[3], header[4], header[5], header[6], header[7],
     ]);
-    let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let version = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
     if magic != MANIFEST_MAGIC {
         return Err(StrataError::Corruption(format!(
             "invalid manifest magic: {magic:#018x}"
@@ -749,27 +984,52 @@ fn decode_manifest_bytes(
         )));
     }
 
+    // Pre-validate the EOF footer before creating BufReader or allocating any record payload.
+    let body_end = file_len - MANIFEST_FOOTER_SIZE as u64;
+    raw_reader.seek(SeekFrom::Start(body_end))?;
+    let mut pre_footer = [0u8; MANIFEST_FOOTER_SIZE];
+    read_exact_or_corruption(&mut raw_reader, &mut pre_footer, "footer")?;
+    let (footer_record_count, footer_magic, footer_crc) = parse_manifest_footer(&pre_footer);
+    if footer_magic != MANIFEST_FOOTER_MAGIC {
+        return Err(StrataError::Corruption(format!(
+            "invalid manifest footer magic: {footer_magic:#018x}"
+        )));
+    }
+    let max_possible_records =
+        (body_end - MANIFEST_HEADER_SIZE as u64) / MIN_MANIFEST_RECORD_FRAME_SIZE;
+    if footer_record_count < MIN_MANDATORY_SNAPSHOT_RECORDS
+        || footer_record_count > max_possible_records
+    {
+        return Err(StrataError::Corruption(format!(
+            "invalid manifest footer record_count: {footer_record_count} (max possible {max_possible_records})"
+        )));
+    }
+
+    raw_reader.seek(SeekFrom::Start(MANIFEST_HEADER_SIZE as u64))?;
+    let mut reader = BufReader::new(raw_reader);
+    let mut running_crc = crc32c_update(0, &header);
+
     let mut state = VersionState::new(max_levels)?;
-    let mut offset = MANIFEST_HEADER_SIZE;
-    while offset < bytes.len() {
-        let remaining = bytes.len() - offset;
-        if remaining < MANIFEST_RECORD_HEADER_SIZE {
+    let mut seen_file_ids = HashSet::new();
+    let mut seen_next_file_id = false;
+    let mut seen_next_seq = false;
+    let mut seen_min_wal_id = false;
+    let mut record_count = 0u64;
+    let mut offset = MANIFEST_HEADER_SIZE as u64;
+
+    while offset < body_end {
+        let remaining = body_end - offset;
+        if remaining < MANIFEST_RECORD_HEADER_SIZE as u64 {
             return Err(StrataError::Corruption(format!(
                 "truncated manifest record header at offset {offset}: {remaining} bytes left"
             )));
         }
-        let payload_len = u32::from_le_bytes([
-            bytes[offset],
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-        ]) as usize;
-        let stored_crc = u32::from_le_bytes([
-            bytes[offset + 4],
-            bytes[offset + 5],
-            bytes[offset + 6],
-            bytes[offset + 7],
-        ]);
+
+        let mut rec_hdr = [0u8; MANIFEST_RECORD_HEADER_SIZE];
+        read_exact_or_corruption(&mut reader, &mut rec_hdr, "record header")?;
+        let payload_len =
+            u32::from_le_bytes([rec_hdr[0], rec_hdr[1], rec_hdr[2], rec_hdr[3]]) as usize;
+        let stored_crc = u32::from_le_bytes([rec_hdr[4], rec_hdr[5], rec_hdr[6], rec_hdr[7]]);
 
         // Pre-allocation bounds check per ADR 0002 §1.6.
         if !(1..=MAX_MANIFEST_RECORD_SIZE).contains(&payload_len) {
@@ -777,27 +1037,105 @@ fn decode_manifest_bytes(
                 "manifest record payload_len out of bounds at offset {offset}: {payload_len}"
             )));
         }
-        if (payload_len as u64) > (remaining - MANIFEST_RECORD_HEADER_SIZE) as u64 {
+        let body_remaining = remaining - MANIFEST_RECORD_HEADER_SIZE as u64;
+        if (payload_len as u64) > body_remaining {
             return Err(StrataError::Corruption(format!(
-                "truncated manifest record payload at offset {offset}: need {payload_len}, have {}",
-                remaining - MANIFEST_RECORD_HEADER_SIZE
+                "truncated manifest record payload at offset {offset}: need {payload_len}, have {body_remaining}"
             )));
         }
 
-        let payload_start = offset + MANIFEST_RECORD_HEADER_SIZE;
-        let payload_end = payload_start + payload_len;
-        let payload = &bytes[payload_start..payload_end];
+        let mut payload = vec![0u8; payload_len];
+        read_exact_or_corruption(&mut reader, &mut payload, "record payload")?;
 
-        let actual_crc = crc32c(payload);
+        let actual_crc = crc32c(&payload);
         if actual_crc != stored_crc {
             return Err(StrataError::Corruption(format!(
                 "manifest record CRC32C mismatch at offset {offset}: stored {stored_crc:#010x}, actual {actual_crc:#010x}"
             )));
         }
 
-        let edit = VersionEdit::decode_payload(payload)?;
-        state.apply_edit(edit)?;
-        offset = payload_end;
+        running_crc = crc32c_update(running_crc, &rec_hdr);
+        running_crc = crc32c_update(running_crc, &payload);
+
+        let edit = VersionEdit::decode_payload(&payload)?;
+        match edit {
+            VersionEdit::SetNextFileId(_) => {
+                if seen_next_file_id {
+                    return Err(StrataError::Corruption(
+                        "duplicate SetNextFileId in manifest snapshot".to_string(),
+                    ));
+                }
+                seen_next_file_id = true;
+            }
+            VersionEdit::SetNextSeq(_) => {
+                if seen_next_seq {
+                    return Err(StrataError::Corruption(
+                        "duplicate SetNextSeq in manifest snapshot".to_string(),
+                    ));
+                }
+                seen_next_seq = true;
+            }
+            VersionEdit::SetMinWalId(_) => {
+                if seen_min_wal_id {
+                    return Err(StrataError::Corruption(
+                        "duplicate SetMinWalId in manifest snapshot".to_string(),
+                    ));
+                }
+                seen_min_wal_id = true;
+            }
+            _ => {}
+        }
+
+        state.apply_edit_inner(edit, Some(&mut seen_file_ids))?;
+        record_count = record_count
+            .checked_add(1)
+            .ok_or_else(|| StrataError::Corruption("manifest record_count overflow".to_string()))?;
+        if record_count > footer_record_count {
+            return Err(StrataError::Corruption(format!(
+                "manifest record_count exceeds footer: {record_count} > {footer_record_count}"
+            )));
+        }
+        offset += MANIFEST_RECORD_HEADER_SIZE as u64 + payload_len as u64;
+    }
+
+    let mut footer = [0u8; MANIFEST_FOOTER_SIZE];
+    read_exact_or_corruption(&mut reader, &mut footer, "footer")?;
+    if footer != pre_footer {
+        return Err(StrataError::Corruption(
+            "manifest footer changed during read".to_string(),
+        ));
+    }
+
+    // Confirm exact EOF (guards against concurrent growth or trailing bytes).
+    let mut extra = [0u8; 1];
+    loop {
+        match reader.read(&mut extra) {
+            Ok(0) => break,
+            Ok(_) => {
+                return Err(StrataError::Corruption(
+                    "unexpected trailing bytes after manifest footer".to_string(),
+                ));
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    if record_count != footer_record_count {
+        return Err(StrataError::Corruption(format!(
+            "manifest record_count mismatch: decoded {record_count}, footer {footer_record_count}"
+        )));
+    }
+    let actual_snapshot_crc = crc32c_update(running_crc, &footer[..16]);
+    if actual_snapshot_crc != footer_crc {
+        return Err(StrataError::Corruption(format!(
+            "manifest snapshot CRC32C mismatch: stored {footer_crc:#010x}, actual {actual_snapshot_crc:#010x}"
+        )));
+    }
+    if !seen_next_file_id || !seen_next_seq || !seen_min_wal_id {
+        return Err(StrataError::Corruption(
+            "manifest snapshot missing required metadata edit(s)".to_string(),
+        ));
     }
 
     if active_manifest_id >= state.next_file_id {
@@ -806,12 +1144,24 @@ fn decode_manifest_bytes(
             state.next_file_id
         )));
     }
+    if state.min_wal_id > state.next_file_id {
+        return Err(StrataError::Corruption(format!(
+            "manifest min_wal_id {} > next_file_id {}",
+            state.min_wal_id, state.next_file_id
+        )));
+    }
     for (level_idx, files) in state.levels.iter().enumerate() {
         for meta in files {
             if meta.file_id >= state.next_file_id {
                 return Err(StrataError::Corruption(format!(
                     "live SSTable file_id {} at level {level_idx} >= next_file_id {}",
                     meta.file_id, state.next_file_id
+                )));
+            }
+            if meta.file_id == active_manifest_id {
+                return Err(StrataError::Corruption(format!(
+                    "live SSTable file_id {} at level {level_idx} equals active manifest id {active_manifest_id}",
+                    meta.file_id
                 )));
             }
         }
@@ -823,8 +1173,11 @@ fn decode_manifest_bytes(
 /// Removes orphan staging files, unreferenced SSTables, superseded Manifests,
 /// and flushed WAL segments (`wal_id < state.min_wal_id`).
 ///
-/// Ignores non-UTF-8 filenames, unrelated files, subdirectories, and `NotFound`
-/// races. Calls `sync_dir(dir)` iff at least one file was deleted.
+/// Matches canonical `{:06}` filenames only: non-canonical filenames (such as
+/// `2.wal`, `12.sst`, `MANIFEST-15`, or `MANIFEST-0000001`) are ignored as
+/// unrelated non-DB files. Also ignores non-UTF-8 filenames, unrelated files,
+/// non-regular files (subdirectories, symlinks), and `NotFound` races. Calls
+/// `sync_dir(dir)` iff at least one file was deleted.
 pub fn cleanup_orphans(
     dir: &Path,
     state: &VersionState,
@@ -1339,6 +1692,509 @@ mod tests {
         assert!(dir.path().join(CURRENT_FILE_NAME).exists());
         assert!(dir.path().join(wal_file_name(5)).exists());
         assert!(dir.path().join("README.txt").exists());
+        Ok(())
+    }
+
+    fn build_raw_manifest(framed_records: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&MANIFEST_MAGIC.to_le_bytes());
+        out.extend_from_slice(&MANIFEST_FORMAT_VERSION.to_le_bytes());
+        for rec in framed_records {
+            out.extend_from_slice(rec);
+        }
+        let count = framed_records.len() as u64;
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&MANIFEST_FOOTER_MAGIC.to_le_bytes());
+        let snap_crc = crc32c(&out);
+        out.extend_from_slice(&snap_crc.to_le_bytes());
+        out
+    }
+
+    fn frame_raw_payload(payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(MANIFEST_RECORD_HEADER_SIZE + payload.len());
+        let len = u32::try_from(payload.len()).expect("payload fits in u32");
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&crc32c(payload).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn sample_two_sst_state() -> Result<VersionState> {
+        let mut state = VersionState::new(4)?;
+        state.next_file_id = 10;
+        state.next_seq = 50;
+        state.min_wal_id = 3;
+        state.apply_edit(VersionEdit::AddFile {
+            level: 0,
+            meta: sample_meta(4, b"a", b"m", 1, 20),
+        })?;
+        state.apply_edit(VersionEdit::AddFile {
+            level: 1,
+            meta: sample_meta(6, b"a", b"d", 1, 10),
+        })?;
+        Ok(state)
+    }
+
+    #[test]
+    fn every_byte_truncation_and_trailing_bytes_rejected() -> Result<()> {
+        assert_eq!(MANIFEST_FOOTER_MAGIC, u64::from_le_bytes(*b"STRATMFE"));
+        assert_eq!(MANIFEST_FOOTER_SIZE, 20);
+
+        // Empty DB snapshot: 12 B header + 3 * (8 + 9) B mandatory edits + 20 B footer = 83 B.
+        let empty = VersionState::new(4)?;
+        let empty_bytes = encode_manifest_snapshot(&empty, 2)?;
+        assert_eq!(empty_bytes.len(), 83);
+        let decoded_empty = decode_manifest_reader(
+            std::io::Cursor::new(&empty_bytes),
+            empty_bytes.len() as u64,
+            4,
+            1,
+        )?;
+        assert_eq!(decoded_empty.next_file_id, 2);
+        for cut in 0..empty_bytes.len() {
+            let slice = &empty_bytes[..cut];
+            assert!(
+                matches!(
+                    decode_manifest_reader(std::io::Cursor::new(slice), slice.len() as u64, 4, 1),
+                    Err(StrataError::Corruption(_))
+                ),
+                "empty manifest truncation at offset {cut} should fail"
+            );
+        }
+
+        // 2-SST snapshot: every byte offset 0..valid.len() and trailing +1/+16 bytes must fail.
+        let dir = TempDir::new("trunc_all");
+        let mut state = sample_two_sst_state()?;
+        let active_id = Manifest::commit_snapshot(dir.path(), &mut state, None)?;
+        let mpath = dir.path().join(manifest_file_name(active_id));
+        let valid = fs::read(&mpath)?;
+
+        for cut in 0..valid.len() {
+            let slice = &valid[..cut];
+            assert!(
+                matches!(
+                    decode_manifest_reader(
+                        std::io::Cursor::new(slice),
+                        slice.len() as u64,
+                        4,
+                        active_id
+                    ),
+                    Err(StrataError::Corruption(_))
+                ),
+                "truncation at byte {cut}/{} should return Corruption",
+                valid.len()
+            );
+        }
+        // Spot-check on disk via Manifest::load after each record boundary offset.
+        let mut pos = MANIFEST_HEADER_SIZE;
+        while pos < valid.len() - MANIFEST_FOOTER_SIZE {
+            let rec_len =
+                u32::from_le_bytes([valid[pos], valid[pos + 1], valid[pos + 2], valid[pos + 3]])
+                    as usize;
+            pos += MANIFEST_RECORD_HEADER_SIZE + rec_len;
+            fs::write(&mpath, &valid[..pos])?;
+            assert!(
+                matches!(
+                    Manifest::load(dir.path(), 4),
+                    Err(StrataError::Corruption(_))
+                ),
+                "disk record-boundary truncation at offset {pos} should fail"
+            );
+        }
+        for extra_len in [1usize, 16usize] {
+            let mut extended = valid.clone();
+            extended.resize(valid.len() + extra_len, 0xAB);
+            fs::write(&mpath, &extended)?;
+            assert!(matches!(
+                Manifest::load(dir.path(), 4),
+                Err(StrataError::Corruption(_))
+            ));
+        }
+        // Restore valid manifest and verify it loads cleanly.
+        fs::write(&mpath, &valid)?;
+        assert_eq!(Manifest::load(dir.path(), 4)?.unwrap().0, state);
+        Ok(())
+    }
+
+    #[test]
+    fn every_bit_flip_in_manifest_rejected() -> Result<()> {
+        let state = sample_two_sst_state()?;
+        let valid = encode_manifest_snapshot(&state, 11)?;
+        for byte_idx in 0..valid.len() {
+            for bit in 0..8u8 {
+                let mut mutated = valid.clone();
+                mutated[byte_idx] ^= 1 << bit;
+                assert!(
+                    matches!(
+                        decode_manifest_reader(
+                            std::io::Cursor::new(&mutated),
+                            mutated.len() as u64,
+                            4,
+                            10
+                        ),
+                        Err(StrataError::Corruption(_))
+                    ),
+                    "bit flip at byte {byte_idx} bit {bit} should return Corruption"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_tags_with_valid_record_and_footer_crc_rejected() -> Result<()> {
+        let base = vec![
+            frame_raw_payload(&VersionEdit::SetNextFileId(5).encode_payload()?),
+            frame_raw_payload(&VersionEdit::SetNextSeq(10).encode_payload()?),
+            frame_raw_payload(&VersionEdit::SetMinWalId(1).encode_payload()?),
+        ];
+        for bad_tag in [0u8, 6u8, 0xFFu8] {
+            let mut records = base.clone();
+            records.push(frame_raw_payload(&[bad_tag, 0, 0, 0, 0]));
+            let raw = build_raw_manifest(&records);
+            assert!(
+                matches!(
+                    decode_manifest_reader(std::io::Cursor::new(&raw), raw.len() as u64, 4, 1),
+                    Err(StrataError::Corruption(_))
+                ),
+                "tag {bad_tag} must be rejected even with valid record and footer CRC"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_and_duplicate_mandatory_edits_rejected() -> Result<()> {
+        let r_next_id = frame_raw_payload(&VersionEdit::SetNextFileId(5).encode_payload()?);
+        let r_next_seq = frame_raw_payload(&VersionEdit::SetNextSeq(10).encode_payload()?);
+        let r_min_wal = frame_raw_payload(&VersionEdit::SetMinWalId(1).encode_payload()?);
+        let r_add = frame_raw_payload(
+            &VersionEdit::AddFile {
+                level: 0,
+                meta: sample_meta(2, b"a", b"b", 1, 2),
+            }
+            .encode_payload()?,
+        );
+
+        let cases = vec![
+            // Missing each mandatory edit (padded with AddFile so count >= 3).
+            vec![r_next_seq.clone(), r_min_wal.clone(), r_add.clone()],
+            vec![r_next_id.clone(), r_min_wal.clone(), r_add.clone()],
+            vec![r_next_id.clone(), r_next_seq.clone(), r_add],
+            // Duplicate each mandatory edit.
+            vec![
+                r_next_id.clone(),
+                r_next_id.clone(),
+                r_next_seq.clone(),
+                r_min_wal.clone(),
+            ],
+            vec![
+                r_next_id.clone(),
+                r_next_seq.clone(),
+                r_next_seq.clone(),
+                r_min_wal.clone(),
+            ],
+            vec![r_next_id, r_next_seq, r_min_wal.clone(), r_min_wal],
+        ];
+        for (idx, records) in cases.into_iter().enumerate() {
+            let raw = build_raw_manifest(&records);
+            assert!(
+                matches!(
+                    decode_manifest_reader(std::io::Cursor::new(&raw), raw.len() as u64, 4, 1),
+                    Err(StrataError::Corruption(_))
+                ),
+                "mandatory edit case {idx} should return Corruption"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cross_field_invariants_enforced() -> Result<()> {
+        // active_manifest_id == 0 rejected even with valid snapshot.
+        let valid_empty = encode_manifest_snapshot(&VersionState::new(4)?, 2)?;
+        assert!(matches!(
+            decode_manifest_reader(
+                std::io::Cursor::new(&valid_empty),
+                valid_empty.len() as u64,
+                4,
+                0
+            ),
+            Err(StrataError::Corruption(_))
+        ));
+
+        // meta.file_id == active_manifest_id rejected.
+        let mut bad_sst = VersionState::new(4)?;
+        bad_sst.apply_edit(VersionEdit::AddFile {
+            level: 0,
+            meta: sample_meta(5, b"a", b"b", 1, 2),
+        })?;
+        let raw_bad_sst = encode_manifest_snapshot(&bad_sst, 10)?;
+        assert!(matches!(
+            decode_manifest_reader(
+                std::io::Cursor::new(&raw_bad_sst),
+                raw_bad_sst.len() as u64,
+                4,
+                5
+            ),
+            Err(StrataError::Corruption(_))
+        ));
+
+        // min_wal_id > next_file_id rejected.
+        let mut bad_wal = VersionState::new(4)?;
+        bad_wal.min_wal_id = 11;
+        let raw_bad_wal = encode_manifest_snapshot(&bad_wal, 10)?;
+        assert!(matches!(
+            decode_manifest_reader(
+                std::io::Cursor::new(&raw_bad_wal),
+                raw_bad_wal.len() as u64,
+                4,
+                5
+            ),
+            Err(StrataError::Corruption(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_64mib_manifest_rejected_without_large_allocation() -> Result<()> {
+        let dir = TempDir::new("sparse_64m");
+        let sparse_len = 64 * 1024 * 1024u64;
+        let mpath = dir.path().join(manifest_file_name(1));
+        fs::write(dir.path().join(CURRENT_FILE_NAME), b"MANIFEST-000001\n")?;
+
+        // Case 1: valid header + zero-filled sparse 64 MiB (invalid footer magic).
+        {
+            let f = File::create(&mpath)?;
+            f.set_len(sparse_len)?;
+            let mut f = OpenOptions::new().write(true).open(&mpath)?;
+            f.write_all(&MANIFEST_MAGIC.to_le_bytes())?;
+            f.write_all(&MANIFEST_FORMAT_VERSION.to_le_bytes())?;
+        }
+        assert!(matches!(
+            Manifest::load(dir.path(), 4),
+            Err(StrataError::Corruption(_))
+        ));
+
+        // Case 2: valid header + crafted footer + oversized record payload_len = MAX + 1.
+        {
+            let mut f = OpenOptions::new().write(true).open(&mpath)?;
+            f.seek(SeekFrom::Start(MANIFEST_HEADER_SIZE as u64))?;
+            let bad_payload_len = (MAX_MANIFEST_RECORD_SIZE + 1) as u32;
+            f.write_all(&bad_payload_len.to_le_bytes())?;
+            f.write_all(&0u32.to_le_bytes())?;
+            f.seek(SeekFrom::Start(sparse_len - MANIFEST_FOOTER_SIZE as u64))?;
+            f.write_all(&3u64.to_le_bytes())?;
+            f.write_all(&MANIFEST_FOOTER_MAGIC.to_le_bytes())?;
+            f.write_all(&0u32.to_le_bytes())?;
+        }
+        assert!(matches!(
+            Manifest::load(dir.path(), 4),
+            Err(StrataError::Corruption(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn post_commit_sync_error_preserves_superseded_manifest_and_advances_watermark() -> Result<()> {
+        let dir = TempDir::new("post_commit_sync");
+        let mut state = sample_two_sst_state()?;
+        let id1 = Manifest::commit_snapshot(dir.path(), &mut state, None)?;
+
+        state.next_seq = 90;
+        state.min_wal_id = 4;
+        let err = Manifest::commit_snapshot_with_sync(dir.path(), &mut state, Some(id1), &|_| {
+            Err(StrataError::Io("injected post-commit sync_dir".to_string()))
+        });
+        match err {
+            Err(ManifestCommitError::PostCommitSync {
+                manifest_id,
+                next_file_id,
+                ..
+            }) => {
+                assert_eq!(manifest_id, id1 + 1);
+                assert_eq!(next_file_id, id1 + 2);
+                assert_eq!(state.next_file_id, next_file_id);
+                // Superseded MANIFEST must still exist when post-commit sync fails.
+                assert!(dir.path().join(manifest_file_name(id1)).exists());
+                assert!(dir.path().join(manifest_file_name(manifest_id)).exists());
+                let (loaded, loaded_id) = Manifest::load(dir.path(), 4)?.expect("manifest exists");
+                assert_eq!(loaded_id, manifest_id);
+                assert_eq!(loaded, state);
+            }
+            other => panic!("expected PostCommitSync, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn commit_snapshot_validates_full_version_state_before_writing() {
+        let dir = TempDir::new("precommit_validate");
+
+        // Duplicate file_id across levels.
+        let mut dup = VersionState::new(4).unwrap();
+        dup.next_file_id = 10;
+        dup.levels[0].push(sample_meta(2, b"a", b"b", 1, 2));
+        dup.levels[1].push(sample_meta(2, b"c", b"d", 1, 2));
+        assert!(matches!(
+            Manifest::commit_snapshot(dir.path(), &mut dup, None),
+            Err(ManifestCommitError::PreCommit(_))
+        ));
+
+        // L1+ overlapping ranges.
+        let mut overlap = VersionState::new(4).unwrap();
+        overlap.next_file_id = 10;
+        overlap.levels[1].push(sample_meta(2, b"a", b"f", 1, 2));
+        overlap.levels[1].push(sample_meta(3, b"e", b"z", 1, 2));
+        assert!(matches!(
+            Manifest::commit_snapshot(dir.path(), &mut overlap, None),
+            Err(ManifestCommitError::PreCommit(_))
+        ));
+
+        // L1+ touching endpoints.
+        let mut touching = VersionState::new(4).unwrap();
+        touching.next_file_id = 10;
+        touching.levels[1].push(sample_meta(2, b"a", b"m", 1, 2));
+        touching.levels[1].push(sample_meta(3, b"m", b"z", 1, 2));
+        assert!(matches!(
+            Manifest::commit_snapshot(dir.path(), &mut touching, None),
+            Err(ManifestCommitError::PreCommit(_))
+        ));
+
+        // min_wal_id > next_file_id_after.
+        let mut bad_wal = VersionState::new(4).unwrap();
+        bad_wal.next_file_id = 10;
+        bad_wal.min_wal_id = 12;
+        assert!(matches!(
+            Manifest::commit_snapshot(dir.path(), &mut bad_wal, None),
+            Err(ManifestCommitError::PreCommit(_))
+        ));
+
+        // levels.len() < 2.
+        let mut too_few = VersionState {
+            levels: vec![Vec::new()],
+            next_file_id: 2,
+            next_seq: 0,
+            min_wal_id: 0,
+        };
+        assert!(matches!(
+            Manifest::commit_snapshot(dir.path(), &mut too_few, None),
+            Err(ManifestCommitError::PreCommit(_))
+        ));
+
+        // Nothing may have been written to disk.
+        assert!(!dir.path().join(CURRENT_FILE_NAME).exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn canonical_filename_parsing_and_orphan_cleanup() -> Result<()> {
+        // Non-canonical aliases rejected.
+        for bad in ["MANIFEST-1", "MANIFEST-0000001", "MANIFEST-00001"] {
+            assert_eq!(parse_manifest_id(bad), None, "should reject {bad}");
+        }
+        for bad in ["12.sst", "0000012.sst", "00012.sst"] {
+            assert_eq!(parse_sst_id(bad), None, "should reject {bad}");
+        }
+        for bad in ["2.wal", "0000002.wal", "00002.wal"] {
+            assert_eq!(parse_wal_id(bad), None, "should reject {bad}");
+        }
+        for bad in [
+            "MANIFEST-1\n",
+            "MANIFEST-0000001\n",
+            "MANIFEST-000000\n",
+            "MANIFEST-000000",
+        ] {
+            assert!(
+                matches!(parse_current_contents(bad), Err(StrataError::Corruption(_))),
+                "CURRENT={bad:?} should be rejected"
+            );
+        }
+
+        // Canonical ID 0 remains parseable so orphans like MANIFEST-000000 are cleaned up.
+        assert_eq!(parse_manifest_id("MANIFEST-000000"), Some(0));
+        assert_eq!(parse_sst_id("000000.sst"), Some(0));
+        assert_eq!(parse_wal_id("000000.wal"), Some(0));
+
+        let dir = TempDir::new("canonical_cleanup");
+        let mut state = VersionState::new(4)?;
+        state.next_file_id = 10;
+        state.min_wal_id = 3;
+        fs::write(dir.path().join("MANIFEST-000000"), b"orphan-zero")?;
+        fs::write(dir.path().join("MANIFEST-000005"), b"active")?;
+        fs::write(dir.path().join("MANIFEST-15"), b"non-canonical")?;
+        fs::write(dir.path().join("12.sst"), b"non-canonical")?;
+        fs::write(dir.path().join("2.wal"), b"non-canonical")?;
+
+        let report = cleanup_orphans(dir.path(), &state, 5)?;
+        assert_eq!(report.manifest_files, 1);
+        assert_eq!(report.total_removed(), 1);
+        assert!(!dir.path().join("MANIFEST-000000").exists());
+        assert!(dir.path().join("MANIFEST-000005").exists());
+        assert!(dir.path().join("MANIFEST-15").exists());
+        assert!(dir.path().join("12.sst").exists());
+        assert!(dir.path().join("2.wal").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_regular_files_rejected_cleanly() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        // CURRENT is a directory.
+        let dir1 = TempDir::new("cur_dir");
+        fs::create_dir(dir1.path().join(CURRENT_FILE_NAME))?;
+        assert!(matches!(
+            Manifest::load(dir1.path(), 4),
+            Err(StrataError::Corruption(_))
+        ));
+
+        // CURRENT is a dangling symlink.
+        let dir2 = TempDir::new("cur_dangling");
+        symlink(
+            dir2.path().join("does-not-exist"),
+            dir2.path().join(CURRENT_FILE_NAME),
+        )?;
+        assert!(matches!(
+            Manifest::load(dir2.path(), 4),
+            Err(StrataError::Corruption(_))
+        ));
+
+        // CURRENT is a symlink to a valid file.
+        let dir3 = TempDir::new("cur_sym");
+        fs::write(dir3.path().join("real_cur"), b"MANIFEST-000001\n")?;
+        symlink(
+            dir3.path().join("real_cur"),
+            dir3.path().join(CURRENT_FILE_NAME),
+        )?;
+        assert!(matches!(
+            Manifest::load(dir3.path(), 4),
+            Err(StrataError::Corruption(_))
+        ));
+
+        // MANIFEST-000001 is a directory.
+        let dir4 = TempDir::new("man_dir");
+        fs::write(dir4.path().join(CURRENT_FILE_NAME), b"MANIFEST-000001\n")?;
+        fs::create_dir(dir4.path().join(manifest_file_name(1)))?;
+        assert!(matches!(
+            Manifest::load(dir4.path(), 4),
+            Err(StrataError::Corruption(_))
+        ));
+
+        // MANIFEST-000001 is a symlink to a valid manifest.
+        let dir5 = TempDir::new("man_sym");
+        let empty = encode_manifest_snapshot(&VersionState::new(4)?, 2)?;
+        fs::write(dir5.path().join("real_man"), &empty)?;
+        fs::write(dir5.path().join(CURRENT_FILE_NAME), b"MANIFEST-000001\n")?;
+        symlink(
+            dir5.path().join("real_man"),
+            dir5.path().join(manifest_file_name(1)),
+        )?;
+        assert!(matches!(
+            Manifest::load(dir5.path(), 4),
+            Err(StrataError::Corruption(_))
+        ));
         Ok(())
     }
 }

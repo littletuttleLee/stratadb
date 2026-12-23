@@ -62,12 +62,14 @@ impl CompactionOutput {
     /// Emits all `RemoveFile` edits strictly before any `AddFile` edits so
     /// trivial moves (preserving `file_id`) and overlapping L1+ replacements
     /// apply cleanly to [`VersionState`].
-    pub fn into_version_edits(&self) -> Vec<VersionEdit> {
+    pub fn into_version_edits(&self) -> Result<Vec<VersionEdit>> {
+        let in_lvl = u32::try_from(self.input_level)
+            .map_err(|_| StrataError::Internal("input_level exceeds u32::MAX".to_string()))?;
+        let out_lvl = u32::try_from(self.output_level)
+            .map_err(|_| StrataError::Internal("output_level exceeds u32::MAX".to_string()))?;
         let mut edits = Vec::with_capacity(
             self.removed_input_files.len() + self.removed_output_files.len() + self.new_ssts.len(),
         );
-        let in_lvl = self.input_level as u32;
-        let out_lvl = self.output_level as u32;
         for &file_id in &self.removed_input_files {
             edits.push(VersionEdit::RemoveFile {
                 level: in_lvl,
@@ -86,7 +88,7 @@ impl CompactionOutput {
                 meta: meta.clone(),
             });
         }
-        edits
+        Ok(edits)
     }
 }
 
@@ -342,12 +344,26 @@ pub fn execute_compaction<F>(
 where
     F: FnMut() -> Result<u64>,
 {
+    if task.input_level > task.output_level
+        || task.output_level >= options.max_levels
+        || u32::try_from(task.input_level).is_err()
+        || u32::try_from(task.output_level).is_err()
+    {
+        return Err(StrataError::Internal(format!(
+            "invalid compaction level transition: {} -> {} (max_levels = {})",
+            task.input_level, task.output_level, options.max_levels
+        )));
+    }
     let removed_input_files: Vec<u64> = task.input_files.iter().map(|m| m.file_id).collect();
     let removed_output_files: Vec<u64> = task.output_files.iter().map(|m| m.file_id).collect();
 
     // Fast path: trivial move (zero disk I/O; does not require opened readers).
     if task.is_trivial_move {
-        if task.input_level == 0 || task.input_files.len() != 1 || !task.output_files.is_empty() {
+        if task.input_level == 0
+            || task.output_level <= task.input_level
+            || task.input_files.len() != 1
+            || !task.output_files.is_empty()
+        {
             return Err(StrataError::Internal(
                 "invalid trivial move compaction task".to_string(),
             ));
@@ -364,6 +380,11 @@ where
         });
     }
 
+    if task.input_level == task.output_level && !task.output_files.is_empty() {
+        return Err(StrataError::Internal(
+            "same-level compaction must have empty output_files".to_string(),
+        ));
+    }
     if task.input_files.len() != input_readers.len() {
         return Err(StrataError::Internal(
             "compaction input_readers length mismatch".to_string(),
@@ -373,6 +394,15 @@ where
         return Err(StrataError::Internal(
             "compaction output_readers length mismatch".to_string(),
         ));
+    }
+    for level_files in deeper_levels {
+        debug_assert!(
+            level_files.iter().all(|m| m.min_user_key <= m.max_user_key)
+                && level_files
+                    .windows(2)
+                    .all(|w| w[0].max_user_key < w[1].min_user_key),
+            "deeper_levels slice must be strictly ascending and non-overlapping"
+        );
     }
 
     // Order sources: input_readers first (newest-first for L0), then output_readers.
@@ -672,7 +702,7 @@ mod tests {
         assert_eq!(output.new_ssts, vec![task2.input_files[0].clone()]);
 
         // Edits apply cleanly (RemoveFile before AddFile preserves file_id).
-        for edit in output.into_version_edits() {
+        for edit in output.into_version_edits()? {
             state.apply_edit(edit)?;
         }
         assert!(state.levels[1].is_empty());
@@ -895,6 +925,82 @@ mod tests {
         );
         assert!(err.is_err());
         assert!(!dir.path().join(sst_file_name(50)).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn execute_compaction_rejects_invalid_level_transitions_and_shapes() -> Result<()> {
+        let dir = TempDir::new("invalid_tasks");
+        let opts = test_opts(); // max_levels = 4
+        let sample = meta(1, 100, b"a", b"b", 1, 2);
+        let sample_out = meta(2, 100, b"c", b"d", 1, 2);
+
+        let invalid_tasks = [
+            // input_level > output_level (upward compaction).
+            CompactionTask {
+                input_level: 2,
+                output_level: 1,
+                input_files: vec![sample.clone()],
+                output_files: vec![],
+                target_file_size: 1024,
+                is_trivial_move: false,
+            },
+            // output_level >= max_levels.
+            CompactionTask {
+                input_level: 3,
+                output_level: 4,
+                input_files: vec![sample.clone()],
+                output_files: vec![],
+                target_file_size: 1024,
+                is_trivial_move: false,
+            },
+            // is_trivial_move with output_level <= input_level.
+            CompactionTask {
+                input_level: 1,
+                output_level: 1,
+                input_files: vec![sample.clone()],
+                output_files: vec![],
+                target_file_size: 1024,
+                is_trivial_move: true,
+            },
+            // input_level == output_level with non-empty output_files.
+            CompactionTask {
+                input_level: 3,
+                output_level: 3,
+                input_files: vec![sample],
+                output_files: vec![sample_out],
+                target_file_size: 1024,
+                is_trivial_move: false,
+            },
+        ];
+
+        for (idx, task) in invalid_tasks.iter().enumerate() {
+            let res = execute_compaction(dir.path(), task, vec![], vec![], &[], &opts, || {
+                panic!("invalid task {idx} must not allocate file IDs")
+            });
+            assert!(
+                matches!(res, Err(StrataError::Internal(_))),
+                "invalid task {idx} should return StrataError::Internal, got {res:?}"
+            );
+        }
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let overflow_out = CompactionOutput {
+                input_level: (u32::MAX as usize) + 1,
+                output_level: (u32::MAX as usize) + 1,
+                removed_input_files: vec![],
+                removed_output_files: vec![],
+                new_ssts: vec![],
+                is_trivial_move: false,
+                dropped_versions: 0,
+                dropped_tombstones: 0,
+            };
+            assert!(matches!(
+                overflow_out.into_version_edits(),
+                Err(StrataError::Internal(_))
+            ));
+        }
         Ok(())
     }
 }
