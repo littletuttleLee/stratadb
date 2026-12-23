@@ -11,8 +11,11 @@ pub mod checksum;
 pub mod key;
 pub mod memory;
 pub mod memtable;
+pub mod merge_iter;
 pub mod options;
 pub mod skiplist;
+pub mod sstable;
+pub mod wal;
 
 pub use memory::InMemoryEngine;
 pub use options::{LsmOptions, LsmStats};

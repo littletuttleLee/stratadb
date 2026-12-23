@@ -98,7 +98,7 @@ Records are appended sequentially from offset `0`:
   4. Read `payload_len` bytes and validate CRC and fields:
      - Any CRC mismatch or invalid field returns `Err(StrataError::Corruption(...))` (both mid-log and final record — bit flips are never silently ignored).
   5. Advance `offset += 8 + payload_len as u64`, `valid_end = offset`.
-- **Replay idempotency**: Skip records with `seq <= persisted_seq` (from Manifest / flushed SSTables). Advance `next_seq = max(next_seq, seq + 1)` for newly replayed records.
+- **Replay idempotency**: Skip already-flushed records using an explicit cutoff—either inclusive `seq <= max_flushed_seq` (from flushed SSTables) or exclusive `seq < min_seq` (from Manifest `SetNextSeq`); replay all records (including `seq = 0`) when no cutoff is set. Track `max_seq` across valid records and advance `next_seq = max(next_seq, max_seq.saturating_add(1))` (or return an error if `u64::MAX` is exhausted).
 - **Durability modes**:
   - `sync_on_write = false` (default): `put()`/`delete()` call `write_all()` to the WAL FD without `fsync`; `flush()` syncs the WAL and freezes/flushes active MemTable state to an L0 SSTable.
   - `sync_on_write = true`: every `put()`/`delete()` calls `write_all()` + `sync_all()` on the active WAL before returning.
@@ -170,7 +170,7 @@ Every valid SSTable contains at least 1 Data Block and 1 Index Block entry; empt
 | `36..44` | 8 | `magic` | `u64 LE` (`SST_MAGIC = 0x5453_5354_4152_5453`) |
 | `44..48` | 4 | `crc32c` | `u32 LE` (covers bytes `0..44`) |
 
-- **Footer validation**: `file_len >= 48`, CRC32C matches `footer[0..44]`, `magic == SST_MAGIC`, `version == SST_FORMAT_VERSION`, `index_handle.size >= 9`, `index_handle.offset.checked_add(index_handle.size) == Some(file_len - 48)`, and if `filter_handle.size > 0` then `filter_handle.size >= 11` and `filter_handle.offset.checked_add(filter_handle.size) <= Some(index_handle.offset)`.
+- **Footer validation**: `file_len >= 48`, CRC32C matches `footer[0..44]`, `magic == SST_MAGIC`, `version == SST_FORMAT_VERSION`, `index_handle.size >= 9`, `index_handle.offset.checked_add(index_handle.size) == Some(file_len - 48)`, if `filter_handle.size == 0` then `filter_handle.offset == 0`, and if `filter_handle.size > 0` then `filter_handle.size >= 11` and `filter_handle.offset.checked_add(filter_handle.size) <= Some(index_handle.offset)`.
 
 #### SSTable Atomic Write Sequence
 
